@@ -66,6 +66,9 @@ const getPlatformName = (platform) => ({
     kugou: '酷狗音乐',
 }[platform] || platform || '未知平台')
 
+// QQ musickey 严格 72 小时过期，满 48 小时提前主动续期
+const TENCENT_PROACTIVE_REFRESH_AGE_MS = 48 * 60 * 60 * 1000
+
 export const isFmPriorityCookie = (cookie, getPriorityId = store.getFmPriorityCookieId.bind(store)) =>
     Boolean(cookie?.fmPriority || getPriorityId(cookie?.platform) === cookie?.id)
 
@@ -77,6 +80,7 @@ class CookieMonitor {
         this.lastCheckTime = null
         this.checkCount = 0
         this.errorCount = 0
+        this.refreshingCookies = new Map()
     }
 
     start() {
@@ -171,11 +175,18 @@ class CookieMonitor {
             let nowValid = result.valid
             const wasCanPlayVip = cookie.userInfo?.canPlayVip
             let nowCanPlayVip = result.userInfo?.canPlayVip
+            const shouldProactiveRefresh = cookie.platform === 'tencent'
+                && this.shouldProactivelyRefreshTencentCookie(cookie)
 
-            // QQ：失效或失去 VIP 播放能力时先尝试续期
-            if (cookie.platform === 'tencent' && (!nowValid || (wasCanPlayVip === true && nowCanPlayVip === false))) {
-                console.log(`[CookieMonitor] QQ Cookie 异常，尝试自动续期: ${cookie.note || cookie.id}`)
-                const refreshResult = await this.refreshTencentCookie(cookie)
+            // QQ：失效、失去 VIP 能力或临期满 48 小时先尝试自动续期
+            if (cookie.platform === 'tencent' && (!nowValid || (wasCanPlayVip === true && nowCanPlayVip === false) || shouldProactiveRefresh)) {
+                const reason = !nowValid
+                    ? 'Cookie 失效自动续期'
+                    : (wasCanPlayVip === true && nowCanPlayVip === false)
+                        ? 'VIP 能力异常自动续期'
+                        : '临期主动续期'
+                console.log(`[CookieMonitor] QQ Cookie 触发${reason}: ${cookie.note || cookie.id}`)
+                const refreshResult = await this.refreshTencentCookie(cookie, { reason })
                 if (refreshResult.success) {
                     const latest = store.getCookie(cookie.id) || cookie
                     result = await validateCookie(latest.platform, latest.cookie)
@@ -285,13 +296,52 @@ class CookieMonitor {
         })
     }
 
-    async refreshTencentCookie(cookie) {
-        try {
-            // 优先完整 Cookie 续期（对齐 QQMusicApi refresh_credential，需 musickey + refresh_key 等）
-            let refreshResult = await refreshTencentCookie(cookie.cookie)
+    async refreshTencentCookie(cookie, options = {}) {
+        return await this.refreshTencentCookieWithOptions(cookie, options)
+    }
 
-            const cookieObj = this.parseCookieString(cookie.cookie)
-            const refreshToken = cookieObj.psrf_qqrefresh_token || cookieObj.refresh_token || cookie.refreshToken
+    hasTencentRefreshCredentials(cookie) {
+        if (!cookie || cookie.platform !== 'tencent') return false
+        const cookieObj = this.parseCookieString(cookie.cookie)
+        const uin = cookieObj.uin || cookieObj.wxuin || cookieObj.qqmusic_uin || ''
+        const musickey = cookieObj.qqmusic_key || cookieObj.qm_keyst || ''
+        const refreshCredential = cookieObj.refresh_key || cookieObj.psrf_qqrefresh_token || cookieObj.refresh_token || cookie.refreshToken || ''
+        return Boolean(uin && musickey && refreshCredential)
+    }
+
+    shouldProactivelyRefreshTencentCookie(cookie, now = Date.now()) {
+        if (!this.hasTencentRefreshCredentials(cookie)) return false
+        const cookieObj = this.parseCookieString(cookie.cookie)
+        const rawCreateTime = Number(cookieObj.psrf_musickey_createtime || 0)
+        if (!Number.isFinite(rawCreateTime) || rawCreateTime <= 0) return false
+        const createTimeMs = rawCreateTime > 100_000_000_000 ? rawCreateTime : rawCreateTime * 1000
+        return (now - createTimeMs) >= TENCENT_PROACTIVE_REFRESH_AGE_MS
+    }
+
+    async refreshTencentCookieWithOptions(cookie, options = {}) {
+        const cookieId = cookie?.id
+        if (cookieId && this.refreshingCookies.has(cookieId)) {
+            return await this.refreshingCookies.get(cookieId)
+        }
+        const task = this._executeRefreshTencentCookie(cookie, options)
+        if (cookieId) this.refreshingCookies.set(cookieId, task)
+        try {
+            return await task
+        } finally {
+            if (cookieId && this.refreshingCookies.get(cookieId) === task) {
+                this.refreshingCookies.delete(cookieId)
+            }
+        }
+    }
+
+    async _executeRefreshTencentCookie(cookie, { manual = false, reason = '' } = {}) {
+        try {
+            const current = (cookie?.id && store.getCookie(cookie.id)) || cookie
+            // 优先完整 Cookie 续期（对齐 QQMusicApi refresh_credential，需 musickey + refresh_key 等）
+            let refreshResult = await refreshTencentCookie(current.cookie)
+
+            const cookieObj = this.parseCookieString(current.cookie)
+            const refreshToken = cookieObj.psrf_qqrefresh_token || cookieObj.refresh_token || current.refreshToken
             const uin = cookieObj.uin || cookieObj.wxuin || cookieObj.qqmusic_uin || ''
 
             // 完整 Cookie 失败时，用解析出的字段再试一次（补全 refreshToken / uin 兜底）
@@ -311,10 +361,12 @@ class CookieMonitor {
             }
 
             if (refreshResult.success) {
-                const mergedCookie = this.mergeCookieString(cookie.cookie, refreshResult.cookie)
+                const mergedCookie = this.mergeCookieString(current.cookie, refreshResult.cookie)
 
                 const updateData = {
                     cookie: mergedCookie,
+                    isValid: true,
+                    validationError: null,
                     validatedAt: Date.now()
                 }
 
@@ -324,25 +376,33 @@ class CookieMonitor {
                     updateData.refreshToken = refreshToken
                 }
 
-                await store.updateCookie(cookie.id, updateData, 'monitor', true, { trusted: true })
+                await store.updateCookie(current.id, updateData, manual ? 'admin' : 'monitor', true, { trusted: true })
+
+                const resultText = manual
+                    ? 'Cookie手动刷新成功'
+                    : reason
+                        ? `${reason}成功`
+                        : 'Cookie自动刷新成功'
 
                 await store.addMonitorLog({
                     type: 'cookie_refreshed',
-                    cookieId: cookie.id,
+                    cookieId: current.id,
                     platform: 'tencent',
                     platformName: 'QQ音乐',
-                    note: cookie.note,
-                    result: 'Cookie自动刷新成功'
+                    note: current.note,
+                    result: resultText
                 })
 
-                await this.sendWebhookNotification({
-                    event: 'cookie_refreshed',
-                    title: 'Cookie自动刷新成功 - QQ音乐',
-                    message: `平台: QQ音乐\n备注: ${cookie.note || '无'}\n刷新时间: ${new Date().toLocaleString('zh-CN')}\n状态: Cookie已自动续期\n\n无需手动操作`,
-                    priority: 3
-                })
+                if (!manual) {
+                    await this.sendWebhookNotification({
+                        event: 'cookie_refreshed',
+                        title: 'Cookie自动刷新成功 - QQ音乐',
+                        message: `平台: QQ音乐\n备注: ${current.note || '无'}\n刷新时间: ${new Date().toLocaleString('zh-CN')}\n状态: ${resultText}\n\n无需手动操作`,
+                        priority: 3
+                    })
+                }
 
-                return { success: true }
+                return { success: true, cookie: mergedCookie }
             }
 
             console.error(`[CookieMonitor] QQ Cookie续期失败: ${refreshResult.error}`)

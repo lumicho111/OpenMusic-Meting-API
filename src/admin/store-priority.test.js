@@ -330,4 +330,66 @@ describe('Meting 全局 Cookie 优先级', () => {
             now.mockRestore()
         }
     })
+
+    it('更新 Cookie 内容时同步清空 FM 冷却与错误计数', async () => {
+        const account = {
+            id: 'fm-reset-cookie',
+            platform: 'tencent',
+            note: '默认FM',
+            cookie: 'uin=o1001; qqmusic_key=OLD',
+            isActive: true,
+            isValid: true,
+            fmErrorCount: 3,
+            fmCooldownUntil: Date.now() + 30_000,
+        }
+        store.cookies.set(account.id, account)
+        const save = vi.spyOn(store, 'saveToFile').mockResolvedValue()
+        const addLog = vi.spyOn(store, 'addLog').mockResolvedValue()
+        try {
+            const res = await store.updateCookie(account.id, { cookie: 'uin=o1001; qqmusic_key=NEW' }, 'monitor', true, { trusted: true })
+            expect(res.success).toBe(true)
+            expect(res.data.fmErrorCount).toBe(0)
+            expect(res.data.fmCooldownUntil).toBe(0)
+        } finally {
+            store.cookies.delete(account.id)
+            save.mockRestore()
+            addLog.mockRestore()
+        }
+    })
+
+    it('FM 兜底候选按底层账号身份去重并排除同账号重复记录', () => {
+        const dup1 = { id: 'qq-dup-1', platform: 'tencent', cookie: 'uin=o4471; qqmusic_key=K1', isActive: true, isValid: true, userInfo: { userId: 'o4471', canPlayVip: true } }
+        const dup2 = { id: 'qq-dup-2', platform: 'tencent', cookie: 'uin=o4471; qqmusic_key=K2', isActive: true, isValid: true, userInfo: { userId: '4471', canPlayVip: true } }
+        const dup3 = { id: 'qq-dup-3', platform: 'tencent', cookie: 'uin=o4471; qqmusic_key=K3', isActive: true, isValid: true, userInfo: { userId: '4471', canPlayVip: true } }
+        const other = { id: 'qq-other', platform: 'tencent', cookie: 'uin=o9999; qqmusic_key=K4', isActive: true, isValid: true, userInfo: { userId: '9999', canPlayVip: true } }
+        const getCookies = vi.spyOn(store, 'getCookies').mockReturnValue([dup1, dup2, dup3, other])
+        const random = vi.spyOn(Math, 'random').mockReturnValue(0.6)
+        store.cookies.set(dup1.id, dup1)
+        try {
+            // 去重后候选池只有 [dup1, other]，random=0.6 命中下标 1 (other)，而不是重复的 dup2/dup3
+            expect(store.getFallbackCookieForFm('tencent', [])?.id).toBe('qq-other')
+            // 排除 dup1 后，同 uin 的 dup2/dup3 也一并排除
+            random.mockReturnValue(0)
+            expect(store.getFallbackCookieForFm('tencent', ['qq-dup-1'])?.id).toBe('qq-other')
+        } finally {
+            store.cookies.delete(dup1.id)
+            getCookies.mockRestore()
+            random.mockRestore()
+        }
+    })
+
+    it('getApiLogs 自动补充账号备注且不污染原始日志对象', () => {
+        const originalLogs = store.apiLogs
+        const account = { id: 'note-cookie-id', platform: 'tencent', note: 'QQ音乐扫码登录', userInfo: { nickname: 'QQ用户' } }
+        store.cookies.set(account.id, account)
+        store.apiLogs = [{ id: 'log-1', platform: 'tencent', cookieId: account.id, code: 'FM_TENCENT_TRACE', error: 'ok' }]
+        try {
+            const list = store.getApiLogs(10, 0)
+            expect(list[0].cookieNote).toBe('QQ音乐扫码登录')
+            expect(store.apiLogs[0].cookieNote).toBeUndefined()
+        } finally {
+            store.cookies.delete(account.id)
+            store.apiLogs = originalLogs
+        }
+    })
 })

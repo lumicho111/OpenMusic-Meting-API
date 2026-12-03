@@ -125,7 +125,7 @@ export const buildRefreshResult = (loginData, fallbackUin, deviceCookie = '') =>
     if (loginData.openid) updates.psrf_qqopenid = loginData.openid
     if (loginData.refresh_token) updates.psrf_qqrefresh_token = loginData.refresh_token
     if (loginData.expired_at) updates.psrf_access_token_expiresAt = String(loginData.expired_at)
-    if (loginData.musickeyCreateTime) updates.psrf_musickey_createtime = String(loginData.musickeyCreateTime)
+    updates.psrf_musickey_createtime = String(loginData.musickeyCreateTime || Math.floor(Date.now() / 1000))
     if (loginData.encryptUin) updates.euin = loginData.encryptUin
     if (loginData.loginType !== undefined && loginData.loginType !== null) {
         updates.tmeLoginType = String(loginData.loginType)

@@ -21,7 +21,10 @@ const parseCookieString = (cookieString) => {
     if (!cookieString) return {}
     const cookies = {}
     cookieString.split(';').forEach(item => {
-        const [key, value] = item.trim().split('=')
+        const idx = item.indexOf('=')
+        if (idx <= 0) return
+        const key = item.slice(0, idx).trim()
+        const value = item.slice(idx + 1).trim()
         if (key && value) {
             cookies[key] = value
         }
@@ -84,7 +87,7 @@ const checkNeteaseVipAbility = async (cookieString) => {
 const getTencentMembership = async (cookie) => {
     try {
         const { code, data } = await getVipLoginInfo({
-            uin: cookie.uin || '',
+            uin: cookie.uin || cookie.wxuin || '',
             musickey: cookie.qqmusic_key || cookie.qm_keyst || '',
             loginType: cookie.tmeLoginType || cookie.login_type || 2,
             deviceCookie: cookie.psrf_qqdevice || '',
@@ -93,6 +96,51 @@ const getTencentMembership = async (cookie) => {
         return mapTencentMembership(data)
     } catch {
         return null
+    }
+}
+
+const TENCENT_AUTH_INVALID_CODES = new Set([1000, 104400, 104401])
+
+const probeTencentSession = async (cookieString, uin, authst) => {
+    if (!uin || !authst || uin === '0') {
+        return { valid: false, error: 'Cookie缺少有效的 uin 或 qqmusic_key' }
+    }
+    try {
+        const probeData = {
+            radio: {
+                module: 'music.radioProxy.MbTrackRadioSvr',
+                method: 'get_radio_track',
+                param: { id: 99, num: 1, from: 0, scene: 0, song_ids: [] },
+            },
+            comm: {
+                uin,
+                format: 'json',
+                ct: 11,
+                cv: 14090008,
+                authst,
+            },
+        }
+        const probeUrl = changeUrlQuery(
+            { data: JSON.stringify(probeData) },
+            'https://u.y.qq.com/cgi-bin/musicu.fcg',
+        )
+        const probeRes = await fetch(probeUrl, {
+            headers: {
+                Referer: 'https://y.qq.com/',
+                'User-Agent': 'Mozilla/5.0',
+                Cookie: cookieString,
+            },
+        })
+        const probeResult = await probeRes.json()
+        const code = probeResult?.radio?.code
+        if (code === 0) return { valid: true, error: null }
+        if (TENCENT_AUTH_INVALID_CODES.has(code)) {
+            return { valid: false, error: 'Cookie已过期，请重新获取' }
+        }
+        // 非鉴权类错误不直接误判为失效，避免上游抖动误杀正常账号
+        return { valid: true, error: null, uncertain: true }
+    } catch {
+        return { valid: true, error: null, uncertain: true }
     }
 }
 
@@ -218,17 +266,16 @@ export const validateNeteaseCookie = async (cookieString) => {
 export const validateTencentCookie = async (cookieString) => {
     try {
         const cookie = parseCookieString(cookieString)
+        const uin = cookie.uin || cookie.wxuin || ''
+        const qqmusic_key = cookie.qqmusic_key || cookie.qm_keyst || ''
         
-        if (!cookie.uin && !cookie.qqmusic_key) {
+        if (!uin && !qqmusic_key) {
             return {
                 valid: false,
                 error: 'Cookie缺少必要的认证信息 (uin 或 qqmusic_key)',
                 userInfo: null
             }
         }
-
-        const uin = cookie.uin || ''
-        const qqmusic_key = cookie.qqmusic_key || ''
 
         const membership = await getTencentMembership(cookie)
         const data = {
@@ -278,7 +325,13 @@ export const validateTencentCookie = async (cookieString) => {
                     canPlayVip: isVip
                 }
             }
-        } else if (membership) {
+        } else if (result.req_0 && TENCENT_AUTH_INVALID_CODES.has(result.req_0.code)) {
+            return {
+                valid: false,
+                error: 'Cookie已过期，请重新获取',
+                userInfo: null
+            }
+        } else if (membership?.isVip) {
             return {
                 valid: true,
                 error: null,
@@ -293,13 +346,16 @@ export const validateTencentCookie = async (cookieString) => {
                     canPlayVip: membership.isVip,
                 },
             }
-        } else if (result.req_0 && result.req_0.code === 1000) {
-            return {
-                valid: false,
-                error: 'Cookie已过期，请重新获取',
-                userInfo: null
-            }
         } else {
+            // GetUserInfo 和 vip_login_base 都无法区分过期 key 与有效非 VIP，改用 get_radio_track 探测登录态
+            const sessionProbe = await probeTencentSession(cookieString, uin, qqmusic_key)
+            if (!sessionProbe.valid) {
+                return {
+                    valid: false,
+                    error: sessionProbe.error || 'Cookie已过期，请重新获取',
+                    userInfo: null
+                }
+            }
             return {
                 valid: true,
                 error: null,
@@ -307,7 +363,7 @@ export const validateTencentCookie = async (cookieString) => {
                     userId: uin,
                     nickname: 'QQ用户',
                     avatarUrl: '',
-                    vipType: 0,
+                    vipType: membership?.vipType || 0,
                     isVip: false,
                     isSvip: false,
                     canPlaySvip: false,

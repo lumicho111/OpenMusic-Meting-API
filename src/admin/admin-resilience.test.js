@@ -5,6 +5,7 @@ import store from './store.js'
 import Providers from '../providers/index.js'
 import cookieMonitor, { isFmPriorityCookie } from './cookie-monitor.js'
 import { validateCookie } from './cookie-validator.js'
+import * as tencentRefresh from '../providers/tencent/refresh.js'
 
 vi.mock('./cookie-validator.js', () => ({ validateCookie: vi.fn() }))
 
@@ -242,5 +243,71 @@ describe('后台接口稳定性', () => {
         expect(store.isValidWebhookUrl('http://127.0.0.1:8080/hook')).toBe(false)
         expect(store.isValidWebhookUrl('http://169.254.169.254/latest/meta-data/')).toBe(false)
         expect(store.isValidWebhookUrl('http://10.0.0.1/hook')).toBe(false)
+    })
+
+    it('QQ 非 VIP 账号临期满 48 小时会在巡检中主动续期', async () => {
+        const oldCreateTime = Math.floor((Date.now() - 49 * 60 * 60 * 1000) / 1000)
+        const qqCookie = {
+            id: 'qq-fm-proactive',
+            platform: 'tencent',
+            note: 'QQ默认漫游',
+            cookie: `uin=o10086; qqmusic_key=OLD_KEY; refresh_key=REF_KEY; psrf_musickey_createtime=${oldCreateTime}`,
+            isActive: true,
+            isValid: true,
+            userInfo: { canPlayVip: false },
+        }
+        vi.mocked(validateCookie).mockResolvedValue({
+            valid: true,
+            error: null,
+            userInfo: { userId: 'o10086', isVip: false, canPlayVip: false },
+        })
+        const refreshSpy = vi.spyOn(cookieMonitor, 'refreshTencentCookie').mockResolvedValue({ success: true })
+        vi.spyOn(store, 'getCookie').mockReturnValue(qqCookie)
+        vi.spyOn(store, 'updateCookie').mockResolvedValue({ success: true })
+
+        const res = await cookieMonitor.checkCookie(qqCookie)
+        expect(refreshSpy).toHaveBeenCalledWith(qqCookie, { reason: '临期主动续期' })
+        expect(res).toMatchObject({ valid: true, refreshed: true })
+    })
+
+    it('并发刷新同一 QQ Cookie 时合并为单次续期请求，手动刷新不发 Webhook', async () => {
+        const qqCookie = {
+            id: 'qq-lock-test',
+            platform: 'tencent',
+            note: 'QQ扫码账号',
+            cookie: 'uin=o10087; qqmusic_key=OLD_KEY; refresh_key=REF_KEY',
+            isActive: true,
+            isValid: false,
+        }
+        let releaseRefresh
+        const refreshFn = vi.spyOn(tencentRefresh, 'refreshTencentCookie').mockImplementation(() => new Promise(resolve => {
+            releaseRefresh = () => resolve({
+                success: true,
+                cookie: 'uin=o10087; qqmusic_key=NEW_KEY; qm_keyst=NEW_KEY; psrf_musickey_createtime=1800000000',
+                refreshToken: 'NEW_RT',
+            })
+        }))
+        vi.spyOn(store, 'getCookie').mockReturnValue(qqCookie)
+        const updateSpy = vi.spyOn(store, 'updateCookie').mockResolvedValue({ success: true })
+        const monitorLogSpy = vi.spyOn(store, 'addMonitorLog').mockResolvedValue()
+        const webhookSpy = vi.spyOn(cookieMonitor, 'sendWebhookNotification').mockResolvedValue()
+
+        const p1 = cookieMonitor.refreshTencentCookie(qqCookie, { manual: true })
+        const p2 = cookieMonitor.refreshTencentCookie(qqCookie, { manual: true })
+        releaseRefresh()
+        const [r1, r2] = await Promise.all([p1, p2])
+
+        expect(refreshFn).toHaveBeenCalledTimes(1)
+        expect(r1.success).toBe(true)
+        expect(r2.success).toBe(true)
+        expect(updateSpy).toHaveBeenCalledWith(
+            qqCookie.id,
+            expect.objectContaining({ isValid: true, validationError: null }),
+            'admin',
+            true,
+            { trusted: true },
+        )
+        expect(monitorLogSpy).toHaveBeenCalledWith(expect.objectContaining({ result: 'Cookie手动刷新成功' }))
+        expect(webhookSpy).not.toHaveBeenCalled()
     })
 })

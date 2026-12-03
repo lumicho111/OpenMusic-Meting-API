@@ -318,7 +318,7 @@ export const adminRoutes = (app) => {
             return c.json({ success: false, error: '仅支持QQ音乐Cookie刷新' }, 400)
         }
 
-        const refreshResult = await cookieMonitor.refreshTencentCookie(cookie)
+        const refreshResult = await cookieMonitor.refreshTencentCookie(cookie, { manual: true })
         if (refreshResult.success) {
             return c.json({
                 success: true,
@@ -446,7 +446,7 @@ export const adminRoutes = (app) => {
         if (type === 'lrc' && format === 'json' && !/^[a-z0-9_-]{1,256}$/i.test(id)) {
             return c.json({ error: 'invalid lyric id', code: 'INVALID_LYRIC_ID' }, 400)
         }
-        c.set('apiLogContext', { platform: server })
+        c.set('apiLogContext', { platform: server, requestType: type, songId: id, quality: c.req.query('quality') || '' })
         const pagination = parseNeteasePagination(c.req.query(), server, type)
         if (pagination === null) {
             return c.json({ success: false, error: '分页参数不合法：limit 为 1-100，page 从 1 开始，offset 从 0 开始', code: 'INVALID_PAGINATION' }, 400)
@@ -470,6 +470,15 @@ export const adminRoutes = (app) => {
             }
             if (type === 'url' && (!data || (typeof data === 'object' && !data.url))) {
                 const verification = data?.verificationRequired === true
+                c.set('apiLogContext', {
+                    platform: server,
+                    requestType: type,
+                    songId: id,
+                    quality: c.req.query('quality') || 'standard',
+                    summary: verification
+                        ? `房间账号需要验证，暂无法获取播放地址（歌曲 ${id}）`
+                        : `房间账号无可用播放地址（歌曲 ${id}，音质 ${c.req.query('quality') || 'standard'}）`,
+                })
                 return c.json({ success: false, code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE', error: verification ? '音乐账号需要完成官方验证' : 'no url' }, verification ? 422 : 403)
             }
             if (type === 'url' && data && typeof data === 'object') {

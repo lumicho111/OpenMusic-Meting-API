@@ -41,7 +41,11 @@ app.use('*', async (context, next) => {
                 code,
                 platform: apiLogContext.platform || '',
                 cookieId: apiLogContext.cookieId || '',
-                error: internalError || (typeof payload?.error === 'string' ? payload.error : response),
+                ...(apiLogContext.requestType ? { requestType: apiLogContext.requestType } : {}),
+                ...(apiLogContext.songId ? { songId: apiLogContext.songId } : {}),
+                ...(apiLogContext.quality ? { quality: apiLogContext.quality } : {}),
+                ...(apiLogContext.triedCount ? { triedCount: apiLogContext.triedCount } : {}),
+                error: apiLogContext.summary || internalError || (typeof payload?.error === 'string' ? payload.error : response),
             })
         } catch (error) {
             console.error('[HTTP] 接口日志写入失败', error?.message || error)

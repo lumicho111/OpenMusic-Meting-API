@@ -43,6 +43,45 @@ const API_LOG_CATEGORIES = {
     UPSTREAM_REQUEST_FAILED: 'upstream',
     MUSIC_ACCOUNT_INVALID: 'account',
     MUSIC_ACCOUNT_UNAVAILABLE: 'account',
+    FM_TENCENT_TRACE: 'fm_trace',
+    FM_EMPTY_RESULT: 'fm_trace',
+    FM_FAILOVER_FAILED: 'fm_trace',
+    FM_EXPLICIT_ACCOUNT_FAILED: 'fm_trace',
+}
+
+const getCookieAccountIdentity = (cookie) => {
+    if (!cookie) return ''
+    const normalize = value => String(value || '').trim().replace(/^o/i, '')
+    const userId = normalize(cookie.userInfo?.userId)
+    if (userId) return `${cookie.platform || ''}:uid:${userId}`
+    const cookieStr = String(cookie.cookie || '')
+    if (cookie.platform === 'tencent' && cookieStr) {
+        for (const item of cookieStr.split(';')) {
+            const idx = item.indexOf('=')
+            if (idx <= 0) continue
+            const key = item.slice(0, idx).trim()
+            const value = item.slice(idx + 1).trim()
+            if (['uin', 'wxuin', 'qqmusic_uin', 'str_musicid'].includes(key) && value && value !== '0') {
+                const normalized = normalize(value)
+                if (normalized) return `tencent:uid:${normalized}`
+            }
+        }
+    }
+    return ''
+}
+
+const formatCookieDisplayLabel = (cookie) => {
+    if (!cookie) return ''
+    const note = String(cookie.note || '').trim()
+    const nickname = String(cookie.userInfo?.nickname || '').trim()
+    const genericNickname = !nickname || nickname === 'QQ用户' || nickname === '未知用户'
+    if (cookie.providerName) {
+        return genericNickname ? `${cookie.providerName}（共享）` : `${cookie.providerName} / ${nickname}`
+    }
+    if (note && !note.startsWith('contribution:')) {
+        return !genericNickname && !note.includes(nickname) ? `${note} (${nickname})` : note
+    }
+    return (!genericNickname && nickname) || note || ''
 }
 
 const getApiLogCategory = (code, status) => API_LOG_CATEGORIES[code]
@@ -1258,7 +1297,7 @@ class DataStore {
         const updatedCookie = {
             ...cookie,
             ...safeUpdates,
-            ...(safeUpdates.cookie && safeUpdates.cookie !== cookie.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0 } : {}),
+            ...(safeUpdates.cookie && safeUpdates.cookie !== cookie.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0, fmErrorCount: 0, fmCooldownUntil: 0 } : {}),
             updatedAt: Date.now()
         }
         
@@ -1322,17 +1361,29 @@ class DataStore {
 
     getFallbackCookieForFm(platform, excludedId = []) {
         const excludedIds = new Set(Array.isArray(excludedId) ? excludedId : [excludedId])
-        const excludedCookies = new Set([...excludedIds].map(id => this.getCookie(id)?.cookie).filter(Boolean))
-        const candidates = this.getCookies(platform).filter(cookie =>
-            !excludedIds.has(cookie.id)
-            && !excludedCookies.has(cookie.cookie)
-            && cookie.isActive
-            && isFmCookieAvailable(cookie)
-        )
+        const excludedRecords = [...excludedIds].map(id => this.getCookie(id)).filter(Boolean)
+        const excludedCookies = new Set(excludedRecords.map(item => item.cookie).filter(Boolean))
+        const excludedIdentities = new Set(excludedRecords.map(getCookieAccountIdentity).filter(Boolean))
+        const candidates = this.getCookies(platform).filter(cookie => {
+            if (excludedIds.has(cookie.id) || excludedCookies.has(cookie.cookie)) return false
+            const identity = getCookieAccountIdentity(cookie)
+            if (identity && excludedIdentities.has(identity)) return false
+            return cookie.isActive && isFmCookieAvailable(cookie)
+        })
         if (!candidates.length) return null
         const vipCandidates = candidates.filter(cookie => cookie.userInfo && cookieCanPlayRequirement(cookie, 'VIP'))
         const pool = vipCandidates.length ? vipCandidates : candidates
-        return pool[Math.floor(Math.random() * pool.length)]
+        const uniquePool = []
+        const seenIdentities = new Set()
+        for (const candidate of pool) {
+            const identity = getCookieAccountIdentity(candidate)
+            if (identity) {
+                if (seenIdentities.has(identity)) continue
+                seenIdentities.add(identity)
+            }
+            uniquePool.push(candidate)
+        }
+        return uniquePool[Math.floor(Math.random() * uniquePool.length)]
     }
 
     async recordCookieFmFailure(id) {
@@ -2117,7 +2168,18 @@ class DataStore {
     }
 
     getApiLogs(limit = 100, offset = 0) {
-        return this.apiLogs.slice().reverse().slice(offset, offset + limit)
+        return this.apiLogs.slice().reverse().slice(offset, offset + limit).map(log => {
+            const cookie = log.cookieId ? this.getCookie(log.cookieId) : null
+            const preferred = log.preferredCookieId ? this.getCookie(log.preferredCookieId) : null
+            const cookieNote = log.cookieNote || formatCookieDisplayLabel(cookie)
+            const preferredCookieNote = log.preferredCookieNote || formatCookieDisplayLabel(preferred)
+            if (!cookieNote && !preferredCookieNote) return log
+            return {
+                ...log,
+                ...(cookieNote ? { cookieNote } : {}),
+                ...(preferredCookieNote ? { preferredCookieNote } : {}),
+            }
+        })
     }
 
     generateApiToken() {

@@ -65,3 +65,49 @@ it('renders the daily data backup toggle enabled by default in admin settings', 
     expect(html).toContain('id="backupEnabled" aria-describedby="backupConfigHelp" checked')
     expect(html).toContain('/admin/config/backup')
 })
+
+it('formats interface logs with account notes, Chinese summaries, filtering, and HTML escaping', async () => {
+    const html = adminPageHandler({ html: value => value })
+    const body = html.match(/const loadApiLogs = async \(\) => \{([\s\S]*?)\n        \};/)[1]
+    const tbody = { innerHTML: '' }
+    const summaryEl = { textContent: '' }
+    const hideRoutineEl = { checked: true }
+    const elements = {
+        apiLogsList: tbody,
+        apiLogsSummary: summaryEl,
+        apiLogHideRoutine: hideRoutineEl,
+        apiLogLevelFilter: { value: '' },
+        apiLogPlatformFilter: { value: '' },
+        apiLogCategoryFilter: { value: '' },
+        apiLogKeywordFilter: { value: '' },
+    }
+    const load = new Function('api', 'document', 'formatDate', 'return (async () => {' + body + '})()')
+    await load(async () => ({
+        success: true,
+        data: [
+            { level: 'info', category: 'fm_trace', code: 'FM_TENCENT_TRACE', platform: 'tencent', status: 200, error: '漫游成功' },
+            { level: 'warning', category: 'url_failover', code: 'URL_EMPTY_RESULT', platform: 'netease', status: 200, error: '账号未返回播放链接' },
+            { level: 'warning', category: 'url_failure', code: 'MUSIC_URL_UNAVAILABLE', platform: 'netease', cookieId: 'abc1234567890', cookieNote: '网易主号', status: 403, error: 'no url' },
+            {
+                level: 'warning',
+                category: 'fm_trace',
+                code: 'FM_TENCENT_TRACE',
+                platform: 'tencent',
+                cookieId: 'qq1234567890',
+                cookieNote: 'QQ音乐扫码登录',
+                status: 200,
+                error: 'QQ FM selection {"event":"selection","switched":true,"reason":"preferred_fm_cooldown","identity":{"uin":"***7382"}}',
+            },
+            { level: 'error', category: 'upstream', code: 'INTERNAL_ERROR', platform: 'netease', status: 500, error: '<img src=x onerror=alert(1)>' },
+        ],
+    }), { getElementById: id => elements[id] || null }, () => '2026/12/3 17:00')
+
+    expect(summaryEl.textContent).toContain('显示 3 / 共 5 条')
+    expect(tbody.innerHTML).toContain('网易主号')
+    expect(tbody.innerHTML).toContain('无可用播放地址')
+    expect(tbody.innerHTML).toContain('跳过默认账号，改用 QQ音乐扫码登录 (***7382)')
+    expect(tbody.innerHTML).toContain('<details class="api-log-details">')
+    expect(tbody.innerHTML).not.toContain('URL_EMPTY_RESULT')
+    expect(tbody.innerHTML).not.toContain('<img src=x')
+    expect(tbody.innerHTML).toContain('&lt;img src=x onerror=alert(1)&gt;')
+})

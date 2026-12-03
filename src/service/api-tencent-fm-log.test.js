@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import api from './api.js'
 import store from '../admin/store.js'
 import Providers from '../providers/index.js'
+import cookieMonitor from '../admin/cookie-monitor.js'
 
 describe('QQ FM 来源日志', () => {
     let logs, handle, selected, backup
@@ -137,5 +138,87 @@ describe('QQ FM 来源日志', () => {
         await api(context('netease'))
         expect(traces()).toEqual([])
         expect(console.info).not.toHaveBeenCalled()
+    })
+
+    it('默认 QQ FM 正常命中时不写入冗余前置 selection，且摘要为中文不含原始 JSON', async () => {
+        await api(context())
+        const fmLogs = traces()
+        expect(fmLogs).toHaveLength(1)
+        expect(fmLogs[0].event).toBe('success')
+        expect(fmLogs[0].error).toContain('漫游成功')
+        expect(fmLogs[0].error).not.toContain('{"traceId"')
+    })
+
+    it('默认 QQ FM 遇到登录态失效时原地续期并重试成功，不切号也不进冷却', async () => {
+        const refreshedCookie = {
+            ...selected,
+            cookie: 'uin=o123456789; qqmusic_key=NEW_KEY; refresh_key=PRIVATE_REFRESH; tmeLoginType=2',
+        }
+        handle
+            .mockRejectedValueOnce(new Error('QQ 音乐登录态无效或已过期，无法获取漫游'))
+            .mockResolvedValueOnce([{ id: 'refreshed-song', url: 'refreshed-song', pic: '', lrc: '' }])
+        const refreshSpy = vi.spyOn(cookieMonitor, 'refreshTencentCookie').mockImplementation(async () => {
+            vi.mocked(store.getCookie).mockImplementation(id => (id === 'preferred' ? refreshedCookie : backup))
+            return { success: true, cookie: refreshedCookie.cookie }
+        })
+        const fmFailSpy = vi.spyOn(store, 'recordCookieFmFailure')
+
+        const songs = await api(context())
+        expect(songs).toHaveLength(1)
+        expect(refreshSpy).toHaveBeenCalledTimes(1)
+        expect(handle).toHaveBeenCalledTimes(2)
+        expect(handle.mock.calls[1][2]).toBe(refreshedCookie.cookie)
+        expect(store.getFallbackCookieForFm).not.toHaveBeenCalled()
+        expect(fmFailSpy).not.toHaveBeenCalled()
+        expect(traces()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ event: 'success', cookieId: 'preferred', switched: false, refreshed: true }),
+        ]))
+    })
+
+    it('并发请求同一 QQ FM 账号时按串行队列依次执行，避免撞车报错', async () => {
+        let active = 0
+        let maxConcurrent = 0
+        handle.mockImplementation(async () => {
+            active += 1
+            maxConcurrent = Math.max(maxConcurrent, active)
+            await new Promise(resolve => setTimeout(resolve, 25))
+            active -= 1
+            return [{ id: 'song-serial', url: 'song-serial', pic: '', lrc: '' }]
+        })
+
+        const [first, second] = await Promise.all([api(context()), api(context())])
+        expect(first).toHaveLength(1)
+        expect(second).toHaveLength(1)
+        expect(maxConcurrent).toBe(1)
+    })
+
+    it('无可用播放链接时不逐账号刷屏 URL_EMPTY_RESULT，且写入中文摘要上下文', async () => {
+        const set = vi.fn()
+        const urlAccount1 = { id: 'u1', platform: 'netease', cookie: 'MUSIC_U=1', isActive: true, isValid: true, userInfo: { canPlayVip: true } }
+        const urlAccount2 = { id: 'u2', platform: 'netease', cookie: 'MUSIC_U=2', isActive: true, isValid: true, userInfo: { canPlayVip: true } }
+        vi.spyOn(store, 'getActiveCookieForQuality').mockReturnValue(urlAccount1)
+        vi.spyOn(store, 'getFallbackCookieForQuality')
+            .mockReturnValueOnce(urlAccount2)
+            .mockReturnValueOnce(null)
+        vi.spyOn(store, 'recordCookieUrlFailure').mockResolvedValue()
+        vi.spyOn(Providers.prototype, 'get').mockReturnValue({
+            support_type: ['url'],
+            handle: vi.fn().mockResolvedValue({ url: '' }),
+        })
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        const ctx = {
+            req: { method: 'GET', path: '/api', url: 'http://localhost/api', query: () => ({ server: 'netease', type: 'url', id: 'song-403', quality: 'standard' }), header: () => '' },
+            set, status: vi.fn(), json: value => value,
+        }
+
+        const res = await api(ctx)
+        expect(res).toEqual({ success: false, error: 'no url', code: 'MUSIC_URL_UNAVAILABLE' })
+        expect(logs.mock.calls.map(([entry]) => entry.code)).not.toContain('URL_EMPTY_RESULT')
+        expect(set).toHaveBeenLastCalledWith('apiLogContext', expect.objectContaining({
+            platform: 'netease',
+            songId: 'song-403',
+            triedCount: 2,
+            summary: expect.stringContaining('已尝试 2 个账号'),
+        }))
     })
 })

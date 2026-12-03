@@ -10,8 +10,35 @@ import { resolveLoudnessServiceUrl } from './loudness-config.js'
 import { parseNeteasePagination } from './netease-pagination.js'
 import { musicFailure } from './music-errors.js'
 import { createTencentFmLogger } from './tencent-fm-log.js'
+import cookieMonitor from '../admin/cookie-monitor.js'
 
 const MAX_URL_FAILOVER_RETRIES = 3
+const tencentFmQueues = new Map()
+
+const runTencentFmSerialized = async (cookieId, task) => {
+    if (!cookieId) return await task()
+    const previous = tencentFmQueues.get(cookieId) || Promise.resolve()
+    let release
+    const current = new Promise(resolve => { release = resolve })
+    const chain = previous.then(() => current)
+    tencentFmQueues.set(cookieId, chain)
+    try {
+        await previous
+        return await task()
+    } finally {
+        release()
+        if (tencentFmQueues.get(cookieId) === chain) {
+            tencentFmQueues.delete(cookieId)
+        }
+    }
+}
+
+const hasTencentRefreshCredentials = (cookieRecord) => {
+    if (!cookieRecord || cookieRecord.platform !== 'tencent') return false
+    if (cookieRecord.refreshToken) return true
+    const raw = String(cookieRecord.cookie || '')
+    return /(?:^|;\s*)(?:refresh_key|psrf_qqrefresh_token|refresh_token)=[^;\s]+/.test(raw)
+}
 
 const recordApiLog = async (log) => {
     try {
@@ -73,7 +100,7 @@ export default async (ctx) => {
         ? createTencentFmLogger(ctx, explicitCookie, recordApiLog)
         : null
     if (logTencentFm) await logTencentFm('selection', storedCookie)
-    ctx.set?.('apiLogContext', { platform: server, cookieId: storedCookie?.id || '' })
+    ctx.set?.('apiLogContext', { platform: server, cookieId: storedCookie?.id || '', requestType: type, songId: id, quality: quality || '' })
     if (type === 'url' && !explicitCookie && !storedCookie) {
         ctx.status(503)
         return ctx.json({ success: false, error: '音源暂无可用账号，请稍后重试', code: 'MUSIC_ACCOUNT_UNAVAILABLE' })
@@ -106,28 +133,60 @@ export default async (ctx) => {
         let fmFailure = null
         let hadEmptyResult = false
         let currentCookie = storedCookie
+        const attemptFmCookie = async (candidate) => {
+            let activeCookie = (server === 'tencent' && store.getCookie?.(candidate.id)) || candidate
+            let refreshed = false
+            try {
+                const tracks = await p.get(server).handle(type, id, activeCookie.cookie, { quality, signerUrl, ...pagination })
+                return { ok: true, data: tracks, cookie: activeCookie, refreshed }
+            } catch (error) {
+                const failure = musicFailure(error, server)
+                if (server === 'tencent' && failure.code === 'MUSIC_ACCOUNT_INVALID' && hasTencentRefreshCredentials(activeCookie)) {
+                    const refreshResult = await cookieMonitor.refreshTencentCookie(activeCookie, { reason: 'FM 请求鉴权失效自动续期' })
+                    if (refreshResult?.success) {
+                        activeCookie = store.getCookie?.(activeCookie.id)
+                            || (refreshResult.cookie ? { ...activeCookie, cookie: refreshResult.cookie } : activeCookie)
+                        refreshed = true
+                        try {
+                            const retriedTracks = await p.get(server).handle(type, id, activeCookie.cookie, { quality, signerUrl, ...pagination })
+                            return { ok: true, data: retriedTracks, cookie: activeCookie, refreshed }
+                        } catch (retryError) {
+                            return { ok: false, error: retryError, cookie: activeCookie, refreshed }
+                        }
+                    }
+                    return { ok: false, error, cookie: activeCookie, refreshed: false, refreshError: refreshResult?.error || '' }
+                }
+                return { ok: false, error, cookie: activeCookie, refreshed: false }
+            }
+        }
         while (currentCookie) {
             attemptedIds.push(currentCookie.id)
-            try {
-                data = await p.get(server).handle(type, id, currentCookie.cookie, { quality, signerUrl, ...pagination })
+            const outcome = server === 'tencent'
+                ? await runTencentFmSerialized(currentCookie.id, () => attemptFmCookie(currentCookie))
+                : await attemptFmCookie(currentCookie)
+            const activeCookie = outcome.cookie || currentCookie
+            if (outcome.ok) {
+                data = outcome.data
                 if (Array.isArray(data) && data.length) {
-                    storedCookie = currentCookie
-                    cookie = currentCookie.cookie
-                    ctx.set?.('apiLogContext', { platform: server, cookieId: currentCookie.id })
-                    await store.recordCookieRequestSuccess(currentCookie.id)
-                    await store.recordCookieFmSuccess(currentCookie.id)
-                    if (logTencentFm) await logTencentFm('success', currentCookie, {
+                    storedCookie = activeCookie
+                    cookie = activeCookie.cookie
+                    ctx.set?.('apiLogContext', { platform: server, cookieId: activeCookie.id, requestType: type, songId: id })
+                    await store.recordCookieRequestSuccess(activeCookie.id)
+                    await store.recordCookieFmSuccess(activeCookie.id)
+                    if (logTencentFm) await logTencentFm('success', activeCookie, {
                         attempt: attemptedIds.length,
                         attemptedCookieIds: [...attemptedIds],
                         songCount: data.length,
                         songIds: data.slice(0, 5).map(song => String(song.id || song.songmid || '')),
+                        ...(outcome.refreshed ? { refreshed: true } : {}),
                     })
                     break
                 }
                 hadEmptyResult = true
-                await store.recordCookieFmFailure(currentCookie.id)
-                if (logTencentFm) await logTencentFm('empty', currentCookie, {
+                await store.recordCookieFmFailure(activeCookie.id)
+                if (logTencentFm) await logTencentFm('empty', activeCookie, {
                     attempt: attemptedIds.length, reason: 'empty_result',
+                    ...(outcome.refreshed ? { refreshed: true } : {}),
                 })
                 pendingApiLogs.push({
                     method: ctx.req.method,
@@ -136,15 +195,18 @@ export default async (ctx) => {
                     level: 'warning',
                     code: 'FM_EMPTY_RESULT',
                     platform: server,
-                    cookieId: currentCookie.id,
+                    cookieId: activeCookie.id,
                     preferred: attemptedIds.length === 1,
                     error: 'FM 账号返回空列表',
                 })
-            } catch (error) {
-                fmFailure = musicFailure(error, server)
-                await store.recordCookieFmFailure(currentCookie.id)
-                if (logTencentFm) await logTencentFm('error', currentCookie, {
-                    attempt: attemptedIds.length, reason: fmFailure.code,
+            } else {
+                fmFailure = musicFailure(outcome.error, server)
+                await store.recordCookieFmFailure(activeCookie.id)
+                if (logTencentFm) await logTencentFm('error', activeCookie, {
+                    attempt: attemptedIds.length,
+                    reason: fmFailure.code,
+                    ...(outcome.refreshed ? { refreshed: true } : {}),
+                    ...(outcome.refreshError ? { refreshError: outcome.refreshError } : {}),
                 })
                 pendingApiLogs.push({
                     method: ctx.req.method,
@@ -153,9 +215,9 @@ export default async (ctx) => {
                     level: 'warning',
                     code: fmFailure.code,
                     platform: server,
-                    cookieId: currentCookie.id,
+                    cookieId: activeCookie.id,
                     preferred: attemptedIds.length === 1,
-                    error: fmFailure.error,
+                    error: outcome.refreshError ? `${fmFailure.error}（自动续期失败：${outcome.refreshError}）` : fmFailure.error,
                 })
             }
             try {
@@ -231,6 +293,7 @@ export default async (ctx) => {
         let hadUrlResponse = initialRequestError === null
         let urlFailure = initialRequestError ? musicFailure(initialRequestError, server) : null
         let failoverAttempted = false
+        let urlTriedCount = storedCookie ? 1 : 0
         const downgradeCandidates = []
         if (!url && storedCookie) {
             const attemptedIds = []
@@ -238,20 +301,27 @@ export default async (ctx) => {
             let failoverRetries = 0
             while (!url && storedCookie) {
                 attemptedIds.push(storedCookie.id)
+                urlTriedCount = attemptedIds.length
                 attemptedCookies.add(cookie)
                 if (strictQuality && !payload?.verificationRequired) downgradeCandidates.push(storedCookie)
                 if (!payload?.qualityUnavailable) {
                     await store.recordCookieUrlFailure(storedCookie.id, id, Boolean(payload?.verificationRequired))
-                    pendingApiLogs.push({
-                        method: ctx.req.method,
-                        path: ctx.req.path,
-                        status: 200,
-                        level: 'warning',
-                        code: payload?.verificationRequired ? 'URL_VERIFICATION_REQUIRED' : initialRequestError ? 'URL_ACCOUNT_FAILED' : 'URL_EMPTY_RESULT',
-                        platform: server,
-                        cookieId: storedCookie.id,
-                        error: payload?.verificationRequired ? '账号要求验证' : initialRequestError?.message || '账号未返回播放链接',
-                    })
+                    // 普通空链重试不再逐账号刷屏，由最终失败汇总统一记录；滑块验证与请求异常仍单独保留
+                    if (payload?.verificationRequired || initialRequestError) {
+                        pendingApiLogs.push({
+                            method: ctx.req.method,
+                            path: ctx.req.path,
+                            status: 200,
+                            level: 'warning',
+                            code: payload?.verificationRequired ? 'URL_VERIFICATION_REQUIRED' : 'URL_ACCOUNT_FAILED',
+                            platform: server,
+                            cookieId: storedCookie.id,
+                            songId: id,
+                            error: payload?.verificationRequired
+                                ? `账号需要验证（歌曲 ${id}）`
+                                : (initialRequestError?.message || `账号取链请求失败（歌曲 ${id}）`),
+                        })
+                    }
                 }
                 initialRequestError = null
                 if (failoverRetries >= MAX_URL_FAILOVER_RETRIES) break
@@ -267,6 +337,7 @@ export default async (ctx) => {
                         level: 'error',
                         code: 'URL_FAILOVER_FAILED',
                         platform: server,
+                        songId: id,
                         error: error?.message || '歌曲链接账号分流失败',
                     })
                 }
@@ -274,7 +345,7 @@ export default async (ctx) => {
                 failoverAttempted = true
                 storedCookie = fallbackCookie
                 cookie = fallbackCookie.cookie
-                ctx.set?.('apiLogContext', { platform: server, cookieId: fallbackCookie.id })
+                ctx.set?.('apiLogContext', { platform: server, cookieId: fallbackCookie.id, requestType: type, songId: id, quality: quality || '' })
                 data = null
                 try {
                     data = await p.get(server).handle(type, id, cookie, { quality, signerUrl, ...qualityOptions })
@@ -289,6 +360,7 @@ export default async (ctx) => {
                         code: 'URL_ACCOUNT_FAILED',
                         platform: server,
                         cookieId: fallbackCookie.id,
+                        songId: id,
                         error: error?.message || '账号取链请求失败',
                     })
                 }
@@ -304,7 +376,7 @@ export default async (ctx) => {
                     || Number(candidate.tencentCooldownUntil) > Date.now()) continue
                 storedCookie = candidate
                 cookie = candidate.cookie
-                ctx.set?.('apiLogContext', { platform: server, cookieId: candidate.id })
+                ctx.set?.('apiLogContext', { platform: server, cookieId: candidate.id, requestType: type, songId: id, quality: quality || '' })
                 payload = null
                 try {
                     payload = await p.get(server).handle(type, id, cookie, { quality, signerUrl })
@@ -318,7 +390,7 @@ export default async (ctx) => {
                     pendingApiLogs.push({
                         method: ctx.req.method, path: ctx.req.path, status: 200,
                         level: 'warning', code: 'URL_ACCOUNT_FAILED', platform: server,
-                        cookieId: candidate.id, error: error?.message || '账号取链请求失败',
+                        cookieId: candidate.id, songId: id, error: error?.message || '账号取链请求失败',
                     })
                 }
             }
@@ -341,6 +413,17 @@ export default async (ctx) => {
                 cookieSvip: Boolean(storedCookie?.userInfo?.canPlaySvip),
             }))
             const verification = payload?.verificationRequired === true
+            ctx.set?.('apiLogContext', {
+                platform: server,
+                cookieId: storedCookie?.id || '',
+                requestType: type,
+                songId: id,
+                quality: quality || 'standard',
+                triedCount: urlTriedCount,
+                summary: verification
+                    ? `账号需要验证，暂无法获取播放地址（歌曲 ${id}）`
+                    : `无可用播放地址（歌曲 ${id}，音质 ${quality || 'standard'}${urlTriedCount > 1 ? `，已尝试 ${urlTriedCount} 个账号` : ''}，可能无版权或需单独购买）`,
+            })
             ctx.status(verification ? 422 : 403)
             return ctx.json({ success: false, error: 'no url', code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE' })
         }

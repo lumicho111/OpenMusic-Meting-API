@@ -413,6 +413,75 @@ const getAdminHtml = () => `<!DOCTYPE html>
         .badge-error { background: var(--danger-bg); color: var(--danger); }
         .badge-primary { background: var(--primary-bg); color: var(--primary); }
 
+        .api-log-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 14px;
+            padding: 12px 14px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+        }
+        .api-log-toolbar select,
+        .api-log-toolbar input[type="text"] {
+            height: 34px;
+            padding: 0 10px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            background: var(--bg-card);
+            color: var(--text);
+            font-size: 13px;
+        }
+        .api-log-toolbar input[type="text"] {
+            min-width: 190px;
+            flex: 1 1 200px;
+        }
+        .api-log-check {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13px;
+            color: var(--text-secondary);
+            cursor: pointer;
+            user-select: none;
+        }
+        .api-log-sub {
+            display: block;
+            margin-top: 2px;
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+        .api-log-summary {
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin-left: 10px;
+        }
+        .api-log-details {
+            margin-top: 6px;
+        }
+        .api-log-details summary {
+            cursor: pointer;
+            font-size: 12px;
+            color: var(--primary);
+            user-select: none;
+        }
+        .api-log-details pre {
+            margin-top: 6px;
+            padding: 8px 10px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            font-size: 11px;
+            line-height: 1.45;
+            color: var(--text-secondary);
+            white-space: pre-wrap;
+            word-break: break-all;
+            max-height: 220px;
+            overflow: auto;
+        }
+
         .modal {
             display: none;
             position: fixed;
@@ -1209,12 +1278,45 @@ const getAdminHtml = () => `<!DOCTYPE html>
                 <div class="content-section" id="apiLogsSection">
                     <div class="card">
                         <div class="card-header">
-                            <span class="card-title">接口日志</span>
+                            <div>
+                                <span class="card-title">接口日志</span>
+                                <span class="api-log-summary" id="apiLogsSummary"></span>
+                            </div>
                             <button class="btn btn-default btn-sm" onclick="loadApiLogs()">刷新</button>
+                        </div>
+                        <div class="api-log-toolbar">
+                            <select id="apiLogLevelFilter" onchange="loadApiLogs()">
+                                <option value="">全部级别</option>
+                                <option value="error">错误</option>
+                                <option value="warning">警告</option>
+                                <option value="info">信息</option>
+                            </select>
+                            <select id="apiLogPlatformFilter" onchange="loadApiLogs()">
+                                <option value="">全部平台</option>
+                                <option value="netease">网易云</option>
+                                <option value="tencent">QQ音乐</option>
+                                <option value="qishui">汽水音乐</option>
+                                <option value="kugou">酷狗音乐</option>
+                            </select>
+                            <select id="apiLogCategoryFilter" onchange="loadApiLogs()">
+                                <option value="">全部分类</option>
+                                <option value="url_failure">播放地址</option>
+                                <option value="fm_trace">FM 跟踪</option>
+                                <option value="account">账号状态</option>
+                                <option value="verification">账号验证</option>
+                                <option value="upstream">上游请求</option>
+                                <option value="url_failover">分流重试</option>
+                                <option value="request">请求错误</option>
+                            </select>
+                            <input type="text" id="apiLogKeywordFilter" placeholder="搜索账号、歌曲 ID、错误码或关键词" oninput="loadApiLogs()">
+                            <label class="api-log-check">
+                                <input type="checkbox" id="apiLogHideRoutine" checked onchange="loadApiLogs()">
+                                <span>隐藏常规信息与空重试</span>
+                            </label>
                         </div>
                         <div class="table-container">
                             <table class="table">
-                                <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>方法</th><th>路径</th><th>平台</th><th>账号</th><th>状态</th><th>错误响应</th></tr></thead>
+                                <thead><tr><th>时间</th><th>级别</th><th>分类</th><th>平台</th><th>账号</th><th>状态</th><th>详情说明</th></tr></thead>
                                 <tbody id="apiLogsList"></tbody>
                             </table>
                         </div>
@@ -1976,10 +2078,17 @@ const getAdminHtml = () => `<!DOCTYPE html>
             const res = await api('/admin/api-logs?limit=200');
             if (!res?.success) return;
             const tbody = document.getElementById('apiLogsList');
-            if (!res.data.length) {
-                tbody.innerHTML = '<tr><td colspan="9" class="empty-state"><div class="empty-state-text">暂无接口日志</div></td></tr>';
-                return;
-            }
+            const getControl = (id) => {
+                const el = document.getElementById(id);
+                return el && el !== tbody ? el : null;
+            };
+            const escapeHtml = (value) => String(value === undefined || value === null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+            const platformNames = { netease: '网易云', tencent: 'QQ音乐', qishui: '汽水', kugou: '酷狗' };
+            const requestTypeNames = { url: '播放地址', fm: '私人漫游', search: '搜索', lrc: '歌词', pic: '封面', song: '单曲', playlist: '歌单' };
             const categoryNames = {
                 url_failover: '分流重试',
                 url_failure: '播放地址',
@@ -1989,19 +2098,150 @@ const getAdminHtml = () => `<!DOCTYPE html>
                 request: '请求错误',
                 fm_trace: 'FM 跟踪',
             };
+            const fmReasonNames = {
+                preferred_selected: '命中默认 FM 账号',
+                explicit_cookie: '使用自带 Cookie',
+                no_preference: '未指定默认 FM 账号',
+                preferred_missing: '默认 FM 账号不存在',
+                preferred_platform_mismatch: '默认 FM 账号平台不匹配',
+                preferred_inactive: '默认 FM 账号已禁用',
+                preferred_invalid: '默认 FM 账号已失效',
+                preferred_slider_cooldown: '默认 FM 账号滑块冷却中',
+                preferred_fm_cooldown: '默认 FM 账号 FM 冷却中',
+                preferred_not_selected: '未选中默认 FM 账号',
+                empty_result: '返回空歌单',
+                MUSIC_ACCOUNT_INVALID: '登录态已过期',
+                UPSTREAM_TIMEOUT: '上游请求超时',
+                UPSTREAM_REQUEST_FAILED: '上游请求失败',
+            };
             const levelNames = { info: '信息', warning: '警告', error: '错误' };
             const levelClasses = { info: 'badge-info', warning: 'badge-warning', error: 'badge-error' };
-            tbody.innerHTML = res.data.map(log => '<tr>'
-                + '<td>' + formatDate(log.timestamp) + '</td>'
-                + '<td><span class="badge ' + (levelClasses[log.level] || 'badge-error') + '">' + (levelNames[log.level] || '错误') + '</span></td>'
-                + '<td><span title="' + (log.code || '-') + '">' + (categoryNames[log.category] || log.category || '请求错误') + '</span><br><code>' + (log.code || '-') + '</code></td>'
-                + '<td>' + (log.method || '-') + '</td>'
-                + '<td><code>' + (log.path || '-') + '</code></td>'
-                + '<td>' + (log.platform || '-') + '</td>'
-                + '<td><code>' + (log.cookieId || '-') + '</code></td>'
-                + '<td>' + (log.status || '-') + '</td>'
-                + '<td style="max-width:520px;word-break:break-all;white-space:pre-wrap;">' + (log.error || '-') + '</td>'
-                + '</tr>').join('');
+            const formatLegacyFm = (log, text) => {
+                const jsonIndex = text.indexOf('{');
+                if (jsonIndex === -1) return null;
+                try {
+                    const parsed = JSON.parse(text.slice(jsonIndex));
+                    const tail = parsed.identity && (parsed.identity.uin || parsed.identity.userId) || '';
+                    const who = log.cookieNote ? log.cookieNote + (tail ? ' (' + tail + ')' : '') : (tail || parsed.cookieId || '无可用账号');
+                    const reasonText = fmReasonNames[parsed.reason] || parsed.reason || '';
+                    let summary = '';
+                    if (parsed.event === 'success') {
+                        const prefix = parsed.switched ? '已切号漫游成功（第 ' + (parsed.attempt || 1) + ' 次尝试）' : (parsed.refreshed ? '自动续期后漫游成功' : '漫游成功');
+                        summary = prefix + ' · ' + who + ' · 返回 ' + (parsed.songCount || 0) + ' 首 · ' + (parsed.elapsedMs || 0) + 'ms';
+                    } else if (parsed.event === 'selection') {
+                        summary = parsed.switched ? ('跳过默认账号，改用 ' + who + (reasonText ? ' · 原因：' + reasonText : '')) : ('选用 ' + who + (reasonText ? ' · ' + reasonText : ''));
+                    } else if (parsed.event === 'empty') {
+                        summary = '漫游返回空歌单 · ' + who;
+                    } else if (parsed.event === 'error') {
+                        summary = '漫游失败 · ' + who + (reasonText ? ' · 原因：' + reasonText : '');
+                    } else {
+                        summary = 'QQ 漫游跟踪 · ' + who;
+                    }
+                    return { summary, detailObj: parsed };
+                } catch {
+                    return null;
+                }
+            };
+            const buildDetailCell = (log) => {
+                const rawError = String(log.error || '').trim();
+                let summary = rawError || '-';
+                let detailObj = null;
+                if (rawError === 'no url') {
+                    summary = '无可用播放地址（可能无版权、需单独购买或所有账号均未取到链接）';
+                } else if (rawError === 'fetch failed') {
+                    summary = '上游网络请求失败（fetch failed）';
+                } else if (log.code === 'FM_TENCENT_TRACE' && rawError.indexOf('QQ FM ') === 0 && rawError.indexOf('{') > 0) {
+                    const parsed = formatLegacyFm(log, rawError);
+                    if (parsed) {
+                        summary = parsed.summary;
+                        detailObj = parsed.detailObj;
+                    }
+                }
+                if (!detailObj && (log.traceId || log.songId || log.triedCount || log.attemptedCookieIds || log.songIds)) {
+                    detailObj = {};
+                    if (log.requestType) detailObj.requestType = requestTypeNames[log.requestType] || log.requestType;
+                    if (log.songId) detailObj.songId = log.songId;
+                    if (log.quality) detailObj.quality = log.quality;
+                    if (log.triedCount) detailObj.triedCount = log.triedCount;
+                    if (log.traceId) detailObj.traceId = log.traceId;
+                    if (log.event) detailObj.event = log.event;
+                    if (log.reason) detailObj.reason = fmReasonNames[log.reason] || log.reason;
+                    if (log.switched !== undefined) detailObj.switched = log.switched;
+                    if (log.refreshed) detailObj.refreshed = log.refreshed;
+                    if (log.preferredCookieNote || log.preferredCookieId) detailObj.preferredAccount = log.preferredCookieNote || log.preferredCookieId;
+                    if (log.attempt) detailObj.attempt = log.attempt;
+                    if (log.elapsedMs !== undefined) detailObj.elapsedMs = log.elapsedMs;
+                    if (log.songCount !== undefined) detailObj.songCount = log.songCount;
+                    if (log.songIds && log.songIds.length) detailObj.songIds = log.songIds;
+                }
+                const metaTags = [];
+                if (log.requestType && rawError.indexOf(requestTypeNames[log.requestType] || log.requestType) === -1) {
+                    metaTags.push(requestTypeNames[log.requestType] || log.requestType);
+                }
+                if (log.songId && summary.indexOf(String(log.songId)) === -1) {
+                    metaTags.push('歌曲 ' + log.songId);
+                }
+                let html = '<div>' + escapeHtml(summary) + '</div>';
+                if (metaTags.length) {
+                    html += '<span class="api-log-sub">' + escapeHtml(metaTags.join(' · ')) + '</span>';
+                }
+                if (detailObj && Object.keys(detailObj).length) {
+                    html += '<details class="api-log-details"><summary>技术详情</summary><pre>' + escapeHtml(JSON.stringify(detailObj, null, 2)) + '</pre></details>';
+                }
+                return html;
+            };
+            const allLogs = Array.isArray(res.data) ? res.data : [];
+            const levelFilter = (getControl('apiLogLevelFilter') && getControl('apiLogLevelFilter').value) || '';
+            const platformFilter = (getControl('apiLogPlatformFilter') && getControl('apiLogPlatformFilter').value) || '';
+            const categoryFilter = (getControl('apiLogCategoryFilter') && getControl('apiLogCategoryFilter').value) || '';
+            const keyword = String((getControl('apiLogKeywordFilter') && getControl('apiLogKeywordFilter').value) || '').trim().toLowerCase();
+            const hideRoutineEl = getControl('apiLogHideRoutine');
+            const hideRoutine = Boolean(hideRoutineEl && hideRoutineEl.checked === true);
+            const filtered = allLogs.filter(log => {
+                if (hideRoutine) {
+                    if (log.level === 'info' && !levelFilter) return false;
+                    if (log.code === 'URL_EMPTY_RESULT' && categoryFilter !== 'url_failover') return false;
+                }
+                if (levelFilter && (log.level || 'error') !== levelFilter) return false;
+                if (platformFilter && (log.platform || '') !== platformFilter) return false;
+                if (categoryFilter && (log.category || 'request') !== categoryFilter) return false;
+                if (keyword) {
+                    const haystack = [log.code, log.error, log.cookieNote, log.cookieId, log.songId, log.platform, log.path, log.traceId]
+                        .filter(Boolean).join(' ').toLowerCase();
+                    if (haystack.indexOf(keyword) === -1) return false;
+                }
+                return true;
+            });
+            const summaryEl = getControl('apiLogsSummary');
+            if (summaryEl) {
+                const hiddenCount = allLogs.length - filtered.length;
+                summaryEl.textContent = allLogs.length
+                    ? ('显示 ' + filtered.length + ' / 共 ' + allLogs.length + ' 条' + (hiddenCount > 0 ? '（已过滤 ' + hiddenCount + ' 条）' : ''))
+                    : '暂无记录';
+            }
+            if (!filtered.length) {
+                const emptyTip = allLogs.length ? '当前筛选条件下无匹配日志，可取消勾选“隐藏常规信息与空重试”查看全部' : '暂无接口日志';
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-state"><div class="empty-state-text">' + emptyTip + '</div></td></tr>';
+                return;
+            }
+            tbody.innerHTML = filtered.map(log => {
+                const shortCookieId = log.cookieId ? (log.cookieId.length > 10 ? log.cookieId.slice(0, 8) + '...' : log.cookieId) : '';
+                const accountCell = log.cookieNote
+                    ? ('<span title="' + escapeHtml(log.cookieId || '') + '">' + escapeHtml(log.cookieNote) + '</span>'
+                        + (shortCookieId ? '<span class="api-log-sub"><code>' + escapeHtml(shortCookieId) + '</code></span>' : ''))
+                    : (log.cookieId ? '<code title="' + escapeHtml(log.cookieId) + '">' + escapeHtml(shortCookieId) + '</code>' : '-');
+                const codeText = (log.code || '-');
+                const pathInfo = ((log.method || '') + ' ' + (log.path || '')).trim();
+                return '<tr>'
+                    + '<td style="white-space:nowrap;">' + escapeHtml(formatDate(log.timestamp)) + '</td>'
+                    + '<td><span class="badge ' + (levelClasses[log.level] || 'badge-error') + '">' + (levelNames[log.level] || '错误') + '</span></td>'
+                    + '<td><span title="' + escapeHtml(codeText) + '">' + escapeHtml(categoryNames[log.category] || log.category || '请求错误') + '</span><span class="api-log-sub"><code>' + escapeHtml(codeText) + '</code></span></td>'
+                    + '<td style="white-space:nowrap;">' + escapeHtml(platformNames[log.platform] || log.platform || '-') + '</td>'
+                    + '<td>' + accountCell + '</td>'
+                    + '<td style="white-space:nowrap;"><strong>' + escapeHtml(log.status || '-') + '</strong>' + (pathInfo ? '<span class="api-log-sub">' + escapeHtml(pathInfo) + '</span>' : '') + '</td>'
+                    + '<td style="max-width:540px;word-break:break-word;">' + buildDetailCell(log) + '</td>'
+                    + '</tr>';
+            }).join('');
         };
 
         const loadTokens = async () => {
