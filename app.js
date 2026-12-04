@@ -1,4 +1,6 @@
 import api from './src/service/api.js'
+import rabbitLibrary from './src/service/rabbit-library.js'
+import { apiTokenMiddleware } from './src/middleware/auth.js'
 import { handler } from './src/template.js'
 import { renderHomepage } from './src/homepage.js'
 import { adminPageHandler } from './src/admin/page.js'
@@ -81,6 +83,7 @@ app.use('*', async (c, next) => {
 })
 
 app.get('/api', openmusicMiddleware, api)
+app.get('/rabbit/library', apiTokenMiddleware, rabbitLibrary)
 app.get('/audio/qishui', openmusicMiddleware, async (c) => {
     try {
         return await qishuiAudioResponse(c)
