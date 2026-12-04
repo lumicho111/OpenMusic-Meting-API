@@ -122,8 +122,8 @@ export async function readLibrary(type,server,record,offset=0,limit=30){
 export default async function rabbitLibrary(c){
  const secret=process.env.RABBIT_LIBRARY_TOKEN_ID
  const token=c.get('tokenData')
- // Explicitly bind personal-library access to one administrator-selected API token ID.
- if(!secret||!token||!equal(token.id,secret))return c.json({code:'RABBIT_LIBRARY_FORBIDDEN'},403)
+ // Explicit opt-in from an administrator; preserve optional legacy environment restriction.
+ if(!token||!(Array.isArray(token.permissions)&&token.permissions.includes('rabbit:library:read')||secret&&equal(token.id,secret))||secret&&!equal(token.id,secret))return c.json({code:'RABBIT_LIBRARY_FORBIDDEN'},403)
  const server=c.req.query('server'),type=c.req.query('type')
  if(!['netease','tencent'].includes(server))return c.json({code:'INVALID_PLATFORM'},400)
  const offset=Number(c.req.query('offset')??0),limit=Number(c.req.query('limit')??30)
