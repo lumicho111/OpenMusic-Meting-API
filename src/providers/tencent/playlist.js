@@ -26,6 +26,7 @@ const map_song = (song) => {
         url: config.OVERSEAS ? '' : songmid,
         lrc: songmid,
         songmid,
+        numericId: (song.songid || song.id) ? String(song.songid || song.id) : undefined,
     }
 }
 
