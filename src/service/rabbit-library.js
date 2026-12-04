@@ -30,7 +30,7 @@ const qqAsset=(uid,type,offset,limit,cookie)=>qq('fav/fcgi-bin/fcg_get_profile_o
 const neSong=s=>({id:String(s.id||''),title:s.name||'',artist:(s.ar||s.artists||[]).map(x=>x.name).join(' / '),album:s.al?.name||s.album?.name||'',cover:httpsCover(s.al?.picUrl||s.album?.picUrl),duration:Number(s.dt||s.duration||0)/1000})
 const qqSong=s=>({id:String(s.songmid||s.mid||''),title:s.songname||s.name||s.title||'',artist:(s.singer||[]).map(x=>x.name).join(' / '),album:s.albumname||s.album?.name||'',cover:(s.albummid||s.album?.mid)?'https://y.gtimg.cn/music/photo_new/T002R300x300M000'+(s.albummid||s.album.mid)+'.jpg':'',duration:Number(s.interval||0),numericId:String(s.songid||s.id||'')})
 const nePlaylist=p=>({id:String(p.id||''),name:p.name||'',cover:httpsCover(p.coverImgUrl||p.picUrl),trackCount:Number(p.trackCount||0),playCount:Number(p.playCount||p.playcount||0),creator:p.creator?.nickname||'',collected:Boolean(p.subscribed),description:p.description||''})
-const qqPlaylist=(p,collected=false)=>({id:String(p.dissid||p.tid||(p.dirid?'profile:dir:'+p.dirid:'')),name:p.diss_name||p.dissname||p.title||'',cover:httpsCover(p.diss_cover||p.cover||p.logo||p.imgurl),trackCount:Number(p.song_count||p.song_num||p.song_cnt||p.songnum||0),creator:p.nickname||'',collected,description:p.diss_desc||p.desc||''})
+const qqPlaylist=(p,collected=false)=>({id:String(p.dissid||p.tid||''),name:p.diss_name||p.dissname||p.title||'',cover:httpsCover(p.diss_cover||p.cover||p.logo||p.imgurl),trackCount:Number(p.song_count||p.song_num||p.song_cnt||p.songnum||0),creator:p.nickname||'',collected,description:p.diss_desc||p.desc||''})
 const clean=rows=>rows.filter(x=>x.id&&(x.name||x.title))
 export async function readLibrary(type,server,record,offset=0,limit=30){
  const cookie=record.cookie
@@ -114,7 +114,7 @@ export async function readLibrary(type,server,record,offset=0,limit=30){
    const d=await qqCgi(record,'music.musicsearch.HotkeyService','GetHotkeyForQQMusicMobile',{search_id:String(Date.now())})
    return {items:requireArray(d.vec_hotkey).map(x=>({keyword:x.query||x.title||'',score:x.score||'',content:x.description||''})).filter(x=>x.keyword)}
   }
-  if(type==='playlists'){const [a,b]=await Promise.all([qq('rsc/fcgi-bin/fcg_user_created_diss',{hostuin:uid,sin:offset,size:limit,format:'json',inCharset:'utf8',outCharset:'utf-8'},cookie),qqAsset(uid,3,offset,limit,cookie)]);const owned=requireArray(a.disslist||a.list).map(x=>qqPlaylist(x));const collected=requireArray(b.cdlist).map(x=>qqPlaylist(x,true));const seen=new Set();return {items:clean([...owned,...collected]).filter(x=>!seen.has(x.id)&&seen.add(x.id)),more:owned.length===limit||collected.length===limit}}
+  if(type==='playlists'){const [a,b]=await Promise.all([qq('rsc/fcgi-bin/fcg_user_created_diss',{hostuin:uid,sin:offset,size:limit,format:'json',inCharset:'utf8',outCharset:'utf-8'},cookie),qqAsset(uid,3,offset,limit,cookie)]);const owned=requireArray(a?.disslist||a?.list).map(x=>qqPlaylist(x));const collected=requireArray(b?.cdlist).map(x=>qqPlaylist(x,true));const seen=new Set();return {items:clean([...owned,...collected]).filter(x=>!seen.has(x.id)&&seen.add(x.id)),more:owned.length===limit||collected.length===limit}}
   if(type==='liked'){const d=await qqAsset(uid,1,offset,limit,cookie);const rows=requireArray(d.songlist);return {items:clean(rows.map(x=>qqSong(x.data||x))),more:offset+rows.length<Number(d.totalsong||0)}}
  }
  throw fail(501,'RABBIT_FEATURE_NOT_IMPLEMENTED')
@@ -126,12 +126,14 @@ export default async function rabbitLibrary(c){
  if(!secret||!token||!equal(token.id,secret))return c.json({code:'RABBIT_LIBRARY_FORBIDDEN'},403)
  const server=c.req.query('server'),type=c.req.query('type')
  if(!['netease','tencent'].includes(server))return c.json({code:'INVALID_PLATFORM'},400)
- const offset=Number(c.req.query('offset')||0),limit=Number(c.req.query('limit')||30)
+ const offset=Number(c.req.query('offset')??0),limit=Number(c.req.query('limit')??30)
  if(!Number.isSafeInteger(offset)||offset<0||offset>10000||!Number.isSafeInteger(limit)||limit<1||limit>100)return c.json({code:'INVALID_PAGINATION'},400)
+ if(!['profile','playlists','liked','recent','daily','recommend_playlists','hot','charts','chart_detail','albums','album_detail','comments'].includes(type)||(server==='tencent'&&type==='recent')||(server==='netease'&&type==='chart_detail'))return c.json({code:'RABBIT_FEATURE_NOT_IMPLEMENTED'},501)
  const id=process.env[server==='netease'?'RABBIT_NETEASE_COOKIE_ID':'RABBIT_TENCENT_COOKIE_ID']
- const eligible=store.getCookies(server).filter(x=>x.isActive&&x.isValid!==false&&x.cookie&&x.userInfo?.userId)
+ const configured=store.getCookies(server).filter(x=>x.isActive&&x.cookie&&x.userInfo?.userId)
  // Do not silently select a different user's account.
- const record=id?eligible.find(x=>x.id===id):eligible.length===1?eligible[0]:null
+ const selected=id?configured.find(x=>x.id===id):configured.length===1?configured[0]:null
+ const record=selected?.isValid!==false?selected:null
  if(!record)return c.json({code:'RABBIT_ACCOUNT_NOT_SELECTED'},422)
  try{return c.json(await readLibrary(type,server,{...record,chartId:c.req.query('id'),resourceType:c.req.query('resourceType'),cursor:c.req.query('cursor'),sort:c.req.query('sort')},offset,limit))}
  catch(e){return c.json({code:e.code||'RABBIT_UPSTREAM_FAILED',error:e.code||e.name||'Error'},e.status||502)}
