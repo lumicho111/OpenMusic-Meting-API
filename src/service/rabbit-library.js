@@ -13,6 +13,19 @@ const qqUid = (record) => {const c=cookies(record.cookie);const id=String(c.wxui
 const neUid = record => {const id=String(record.userInfo?.userId||'');if(!/^\d+$/.test(id))throw fail(422,'ACCOUNT_ID_UNAVAILABLE');return id}
 const ne = async (path,params,cookie,crypto='weapi')=>{const r=await neteaseRequest('POST','https://music.163.com/api/'+path,params,{crypto,cookie,signal:AbortSignal.timeout(15000)});if(Number(r?.code)!==200)throw fail(502,'NETEASE_UPSTREAM_'+(Number.isInteger(r?.code)?r.code:'INVALID'));return r}
 const qq = async (path,params,cookie)=>{const r=await fetch('https://c.y.qq.com/'+path+'?'+new URLSearchParams(params),{headers:{Cookie:cookie,Referer:'https://y.qq.com/','User-Agent':'Mozilla/5.0'},redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw fail(502,'QQ_UPSTREAM_HTTP_'+r.status);const j=await r.json();if(Number(j?.code)!==0)throw fail(502,'QQ_UPSTREAM_'+(Number.isInteger(j?.code)?j.code:'INVALID'));return j.data}
+// Discovery CGI definitions follow QQMusicApi recommend.py, top.py and search.py.
+const qqCgi=async(record,module,method,param={})=>{
+ const c=cookies(record.cookie)
+ const body={comm:{uin:qqUid(record),format:'json',ct:11,cv:14090008,authst:c.qqmusic_key||c.qm_keyst||''},req:{module,method,param}}
+ const url=new URL('https://u.y.qq.com/cgi-bin/musicu.fcg')
+ url.searchParams.set('data',JSON.stringify(body))
+ const response=await fetch(url,{headers:{Cookie:record.cookie,Referer:'https://y.qq.com/','User-Agent':'Mozilla/5.0'},redirect:'error',signal:AbortSignal.timeout(15000)})
+ if(!response.ok)throw fail(502,'QQ_UPSTREAM_HTTP_'+response.status)
+ const j=await response.json()
+ if(Number(j?.code)!==0||Number(j?.req?.code)!==0)throw fail(502,'QQ_CGI_'+(Number.isInteger(j?.req?.code)?j.req.code:'INVALID'))
+ if(!j.req.data||typeof j.req.data!=='object')throw fail(502,'UPSTREAM_SCHEMA_CHANGED')
+ return j.req.data
+}
 const qqAsset=(uid,type,offset,limit,cookie)=>qq('fav/fcgi-bin/fcg_get_profile_order_asset.fcg',{format:'json',inCharset:'utf8',outCharset:'utf-8',platform:'yqq.json',needNewCode:0,loginUin:uid,hostUin:0,notice:0,g_tk:5381,ct:20,cid:205360956,userid:uid,reqtype:type,sin:offset,ein:offset+limit-1},cookie)
 const neSong=s=>({id:String(s.id||''),title:s.name||'',artist:(s.ar||s.artists||[]).map(x=>x.name).join(' / '),album:s.al?.name||s.album?.name||'',cover:httpsCover(s.al?.picUrl||s.album?.picUrl),duration:Number(s.dt||s.duration||0)/1000})
 const qqSong=s=>({id:String(s.songmid||s.mid||''),title:s.songname||s.name||s.title||'',artist:(s.singer||[]).map(x=>x.name).join(' / '),album:s.albumname||s.album?.name||'',cover:(s.albummid||s.album?.mid)?'https://y.gtimg.cn/music/photo_new/T002R300x300M000'+(s.albummid||s.album.mid)+'.jpg':'',duration:Number(s.interval||0)})
@@ -33,6 +46,29 @@ export async function readLibrary(type,server,record,offset=0,limit=30){
   if(type==='charts'){const j=await ne('toplist/detail',{},cookie);return {items:clean(requireArray(j.list).map(x=>({...nePlaylist(x),updateFrequency:x.updateFrequency||'',tracks:x.tracks||[]})))}}
  }else{
   const uid=qqUid(record)
+  if(type==='daily'){
+   const d=await qqCgi(record,'music.radioProxy.MbTrackRadioSvr','get_radio_track',{id:99,num:5,from:0,scene:0,song_ids:[]})
+   return {items:clean(requireArray(d.tracks).map(qqSong)),kind:'guess'}
+  }
+  if(type==='recommend_playlists'){
+   const d=await qqCgi(record,'music.playlist.PlaylistSquare','GetRecommendFeed',{From:offset,Size:limit})
+   return {items:clean(requireArray(d.List).map(x=>x.Playlist?.basic).filter(Boolean).map(x=>({id:String(x.id||x.tid||x.dissid||''),name:x.title||x.dissname||x.name||'',cover:httpsCover(x.cover?.default_url||x.picurl),trackCount:Number(x.song_cnt||x.songnum||x.songNum||0),playCount:Number(x.play_cnt||x.listennum||x.playCnt||0),creator:x.creator?.nick||'',collected:false}))),more:Boolean(d.HasMore)}
+  }
+  if(type==='charts'){
+   const d=await qqCgi(record,'music.musicToplist.Toplist','GetAll')
+   return {items:clean(requireArray(d.group).flatMap(g=>requireArray(g.toplist)).map(x=>({id:String(x.topId||''),kind:'chart',name:x.title||'',cover:httpsCover(x.frontPicUrl||x.headPicUrl),trackCount:Number(x.totalNum||0),updateFrequency:x.updateTime||'',tracks:(x.song||[]).slice(0,3).map(t=>({first:t.title||'',second:t.singerName||''}))})))}
+  }
+  if(type==='chart_detail'){
+   const id=String(record.chartId||'')
+   if(!/^\d{1,10}$/.test(id))throw fail(400,'INVALID_CHART_ID')
+   const d=await qqCgi(record,'music.musicToplist.Toplist','GetDetail',{topId:Number(id),offset,num:limit,withTags:true})
+   const rows=requireArray(d.songInfoList)
+   return {items:clean(rows.map(qqSong)),more:offset+rows.length<Number(d.data?.totalNum||0)}
+  }
+  if(type==='hot'){
+   const d=await qqCgi(record,'music.musicsearch.HotkeyService','GetHotkeyForQQMusicMobile',{search_id:String(Date.now())})
+   return {items:requireArray(d.vec_hotkey).map(x=>({keyword:x.query||x.title||'',score:x.score||'',content:x.description||''})).filter(x=>x.keyword)}
+  }
   if(type==='playlists'){const [a,b]=await Promise.all([qq('rsc/fcgi-bin/fcg_user_created_diss',{hostuin:uid,sin:offset,size:limit,format:'json',inCharset:'utf8',outCharset:'utf-8'},cookie),qqAsset(uid,3,offset,limit,cookie)]);const owned=requireArray(a.disslist||a.list).map(x=>qqPlaylist(x));const collected=requireArray(b.cdlist).map(x=>qqPlaylist(x,true));const seen=new Set();return {items:clean([...owned,...collected]).filter(x=>!seen.has(x.id)&&seen.add(x.id)),more:owned.length===limit||collected.length===limit}}
   if(type==='liked'){const d=await qqAsset(uid,1,offset,limit,cookie);const rows=requireArray(d.songlist);return {items:clean(rows.map(x=>qqSong(x.data||x))),more:offset+rows.length<Number(d.totalsong||0)}}
  }
@@ -52,6 +88,6 @@ export default async function rabbitLibrary(c){
  // Do not silently select a different user's account.
  const record=id?eligible.find(x=>x.id===id):eligible.length===1?eligible[0]:null
  if(!record)return c.json({code:'RABBIT_ACCOUNT_NOT_SELECTED'},422)
- try{return c.json(await readLibrary(type,server,record,offset,limit))}
+ try{return c.json(await readLibrary(type,server,{...record,chartId:c.req.query('id')},offset,limit))}
  catch(e){return c.json({code:e.code||'RABBIT_UPSTREAM_FAILED',error:e.code||e.name||'Error'},e.status||502)}
 }
