@@ -9,6 +9,7 @@ export const map_song_list = (songs = []) => {
             ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${song.album.mid}.jpg`
             : '',
         id: song.mid,
+        numericId: song.id == null ? undefined : String(song.id),
         url: song.mid,
         lrc: song.mid,
         songmid: song.mid,
