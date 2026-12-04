@@ -11,7 +11,7 @@ const httpsCover=v=>typeof v==='string'?v.replace(/^\/\//,'https://').replace(/^
 const cookies = raw => Object.fromEntries(String(raw||'').split(';').map(v=>{const i=v.indexOf('=');return i>0?[v.slice(0,i).trim(),v.slice(i+1).trim()]:[]}).filter(v=>v.length===2))
 const qqUid = (record) => {const c=cookies(record.cookie);const id=String(c.wxuin||c.uin||record.userInfo?.userId||'').replace(/^o?0*/,'');if(!/^\d+$/.test(id))throw fail(422,'ACCOUNT_ID_UNAVAILABLE');return id}
 const neUid = record => {const id=String(record.userInfo?.userId||'');if(!/^\d+$/.test(id))throw fail(422,'ACCOUNT_ID_UNAVAILABLE');return id}
-const ne = async (path,params,cookie,crypto='weapi')=>{const r=await neteaseRequest('POST','https://music.163.com/api/'+path,params,{crypto,cookie,signal:AbortSignal.timeout(15000)});if(Number(r?.code)!==200)throw fail(502,'NETEASE_UPSTREAM_'+(Number.isInteger(r?.code)?r.code:'INVALID'));return r}
+const ne = async (path,params,cookie,crypto='weapi')=>{const r=await neteaseRequest('POST','https://music.163.com/api/'+path,params,{crypto,cookie,signal:AbortSignal.timeout(15000),maxResponseBytes:4194304});if(Number(r?.code)!==200)throw fail(502,'NETEASE_UPSTREAM_'+(Number.isInteger(r?.code)?r.code:'INVALID'));return r}
 const qq = async (path,params,cookie)=>{const r=await fetch('https://c.y.qq.com/'+path+'?'+new URLSearchParams(params),{headers:{Cookie:cookie,Referer:'https://y.qq.com/','User-Agent':'Mozilla/5.0'},redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw fail(502,'QQ_UPSTREAM_HTTP_'+r.status);const j=await r.json();if(Number(j?.code)!==0)throw fail(502,'QQ_UPSTREAM_'+(Number.isInteger(j?.code)?j.code:'INVALID'));return j.data}
 // Discovery CGI definitions follow QQMusicApi recommend.py, top.py and search.py.
 const qqCgi=async(record,module,method,param={})=>{
@@ -64,6 +64,14 @@ export async function readLibrary(type,server,record,offset=0,limit=30){
   if(type==='charts'){const j=await ne('toplist/detail',{},cookie);return {items:clean(requireArray(j.list).map(x=>({...nePlaylist(x),updateFrequency:x.updateFrequency||'',tracks:x.tracks||[]})))}}
  }else{
   const uid=qqUid(record)
+  if(type==='album_detail'){
+   const id=String(record.chartId||'')
+   if(!/^[a-zA-Z0-9]{1,40}$/.test(id))throw fail(400,'INVALID_ALBUM_ID')
+   if(/^\d+$/.test(id)&&!Number.isSafeInteger(Number(id)))throw fail(400,'INVALID_ALBUM_ID')
+   const j=await qqCgi(record,'music.musichallAlbum.AlbumSongList','GetAlbumSongList',{begin:offset,num:limit,...(/^\d+$/.test(id)?{albumId:Number(id)}:{albumMid:id})})
+   const rows=requireArray(j.songList)
+   return {items:clean(rows.map(x=>qqSong(x.songInfo||x))),more:offset+rows.length<Number(j.totalNum||0)}
+  }
   if(type==='albums'){
    const c=cookies(cookie),euin=c.euin||c.encryptUin||c.encrypt_uin||''
    if(!euin)throw fail(422,'QQ_ENCRYPTED_ACCOUNT_ID_UNAVAILABLE')
@@ -121,7 +129,7 @@ export default async function rabbitLibrary(c){
  const offset=Number(c.req.query('offset')||0),limit=Number(c.req.query('limit')||30)
  if(!Number.isSafeInteger(offset)||offset<0||offset>10000||!Number.isSafeInteger(limit)||limit<1||limit>100)return c.json({code:'INVALID_PAGINATION'},400)
  const id=process.env[server==='netease'?'RABBIT_NETEASE_COOKIE_ID':'RABBIT_TENCENT_COOKIE_ID']
- const eligible=store.getCookies(server).filter(x=>x.isActive&&x.cookie&&x.userInfo?.userId)
+ const eligible=store.getCookies(server).filter(x=>x.isActive&&x.isValid!==false&&x.cookie&&x.userInfo?.userId)
  // Do not silently select a different user's account.
  const record=id?eligible.find(x=>x.id===id):eligible.length===1?eligible[0]:null
  if(!record)return c.json({code:'RABBIT_ACCOUNT_NOT_SELECTED'},422)
