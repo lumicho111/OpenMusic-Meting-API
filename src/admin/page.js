@@ -2249,24 +2249,49 @@ const getAdminHtml = () => `<!DOCTYPE html>
         };
 
         const loadTokens = async () => {
-            const res = await api('/admin/tokens');
-            if (!res?.success) return;
             const tbody = document.getElementById('tokensList');
-            if (res.data.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="6" class="empty-state"><div class="empty-state-icon">🔑</div><div class="empty-state-text">暂无 API Token</div></td></tr>';
-            } else {
-                tbody.innerHTML = res.data.map(token => {
-                    const tokenPreview = token.id.substring(0, 8) + '...';
-                    return '<tr>' +
-                        '<td>' + escapeHtml(token.name) + (Array.isArray(token.permissions) && token.permissions.includes('rabbit:library:read') ? '<br><small>私人音乐资料库：已授权</small>' : '') + '</td>' +
-                        '<td><code style="font-size:11px;color:var(--text-muted);">' + tokenPreview + '</code></td>' +
-                        '<td>' + formatDate(token.createdAt) + '</td>' +
-                        '<td>' + (token.lastUsedAt ? formatDate(token.lastUsedAt) : '-') + '</td>' +
-                        '<td>' + (token.usageCount || 0) + '</td>' +
-                        '<td class="actions">' +
-                            '<button class="btn btn-danger btn-sm" onclick="deleteToken(\\'' + token.id + '\\',\\'' + token.name + '\\')">删除</button>' +
-                        '</td></tr>';
-                }).join('');
+            const res = await api('/admin/tokens');
+            tbody.replaceChildren();
+            if (!res?.success || !Array.isArray(res.data)) {
+                tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Token 列表加载失败，请重试</td></tr>';
+                return;
+            }
+            if (!res.data.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无 API Token</td></tr>';
+                return;
+            }
+            for (const token of res.data) {
+                const row = document.createElement('tr');
+                const cell = (value) => {
+                    const td = document.createElement('td');
+                    td.textContent = String(value ?? '');
+                    row.appendChild(td);
+                    return td;
+                };
+                const name = cell(token.name);
+                if (Array.isArray(token.permissions) && token.permissions.includes('rabbit:library:read')) {
+                    name.appendChild(document.createElement('br'));
+                    const hint = document.createElement('small');
+                    hint.textContent = '私人音乐资料库：已授权';
+                    name.appendChild(hint);
+                }
+                const preview = cell('');
+                const code = document.createElement('code');
+                code.style.cssText = 'font-size:11px;color:var(--text-muted);';
+                code.textContent = String(token.id || '').slice(0,8) + '...';
+                preview.appendChild(code);
+                cell(formatDate(token.createdAt));
+                cell(token.lastUsedAt ? formatDate(token.lastUsedAt) : '-');
+                cell(token.usageCount || 0);
+                const actions = cell('');
+                actions.className = 'actions';
+                const remove = document.createElement('button');
+                remove.className = 'btn btn-danger btn-sm';
+                remove.type = 'button';
+                remove.textContent = '删除';
+                remove.addEventListener('click', () => deleteToken(token.id, token.name));
+                actions.appendChild(remove);
+                tbody.appendChild(row);
             }
         };
 
