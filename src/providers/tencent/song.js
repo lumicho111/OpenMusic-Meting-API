@@ -379,6 +379,7 @@ export const get_song_info = async (id, cookie = '') => {
         url: config.OVERSEAS ? ((await get_song_url(id))?.url || '') : id,
         lrc: id,
         songmid: id,
+        numericId: result.track_info.id == null ? undefined : String(result.track_info.id),
         duration: Number(result.track_info.interval || 0) * 1000 || undefined,
     }
     return [song_info]
