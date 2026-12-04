@@ -1691,6 +1691,10 @@ const getAdminHtml = () => `<!DOCTYPE html>
                         <label>Token 名称</label>
                         <input type="text" id="tokenName" required placeholder="例如: 自动化脚本">
                     </div>
+                    <div class="form-group">
+                        <label style="display:flex;align-items:center;gap:8px;"><input type="checkbox" id="tokenRabbitLibrary" style="width:auto;margin:0;"> 允许读取私人音乐资料库（Rabbit Float）</label>
+                        <small style="color:var(--text-muted);">允许读取本服务登录账号的歌单、喜欢、推荐和评论；仅为自己信任的应用启用。</small>
+                    </div>
                 </form>
             </div>
             <div class="modal-footer">
@@ -2254,7 +2258,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
                 tbody.innerHTML = res.data.map(token => {
                     const tokenPreview = token.id.substring(0, 8) + '...';
                     return '<tr>' +
-                        '<td>' + token.name + '</td>' +
+                        '<td>' + escapeHtml(token.name) + (Array.isArray(token.permissions) && token.permissions.includes('rabbit:library:read') ? '<br><small>私人音乐资料库：已授权</small>' : '') + '</td>' +
                         '<td><code style="font-size:11px;color:var(--text-muted);">' + tokenPreview + '</code></td>' +
                         '<td>' + formatDate(token.createdAt) + '</td>' +
                         '<td>' + (token.lastUsedAt ? formatDate(token.lastUsedAt) : '-') + '</td>' +
@@ -2279,7 +2283,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
             }
             const res = await api('/admin/tokens', {
                 method: 'POST',
-                body: JSON.stringify({ name })
+                body: JSON.stringify({ name, permissions: document.getElementById('tokenRabbitLibrary').checked ? ['rabbit:library:read'] : [] })
             });
             if (res?.success) {
                 closeModal('tokenModal');
