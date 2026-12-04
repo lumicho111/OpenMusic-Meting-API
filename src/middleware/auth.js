@@ -89,6 +89,11 @@ export const adminMiddleware = async (c, next) => {
     const isApiToken = c.get('isApiToken')
     
     if (isApiToken) {
+        const permissions = c.get('tokenData')?.permissions
+        // Library clients must never manage accounts or grant themselves permissions.
+        if (c.req.path.startsWith('/admin/tokens') || (Array.isArray(permissions) && permissions.includes('rabbit:library:read'))) {
+            return c.json({ success: false, error: '需要管理员网页登录' }, 403)
+        }
         return await next()
     }
     
