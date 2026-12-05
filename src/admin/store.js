@@ -315,6 +315,80 @@ class DataStore {
         return path.join(this.getDataDir(), BACKUP_DIR_NAME)
     }
 
+    // Optional single-instance cloud persistence. The encryption secret stays on the server.
+    configureCloudStore() {
+        const env = globalThis.process?.env || {}
+        const url = env.OPENMUSIC_SUPABASE_URL
+        const secret = env.OPENMUSIC_SUPABASE_SECRET
+        const key = env.OPENMUSIC_STORAGE_KEY
+        if (!url && !secret && !key) return
+        if (!url || !secret || !key || !/^[a-f0-9]{64}$/i.test(key)) throw new Error('Incomplete cloud storage configuration')
+        const endpoint = new URL(url)
+        if (endpoint.protocol !== 'https:' || !/^[a-z0-9]+\.supabase\.co$/.test(endpoint.hostname) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') throw new Error('Invalid Supabase project URL')
+        this.cloudStore = { endpoint: endpoint.origin + '/rest/v1/openmusic_state', secret, key: Buffer.from(key, 'hex'), revision: null }
+    }
+
+    async cloudRequest(method, query, body, prefer) {
+        const cloud = this.cloudStore
+        const headers = { apikey: cloud.secret, 'Content-Type': 'application/json' }
+        if (!cloud.secret.startsWith('sb_secret_')) headers.Authorization = 'Bearer ' + cloud.secret
+        if (prefer) headers.Prefer = prefer
+        const response = await fetch(cloud.endpoint + query, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(15000) })
+        if (!response.ok) throw new Error('Cloud storage HTTP ' + response.status)
+        return response.json()
+    }
+
+    encryptCloudState(value) {
+        const iv = nodeCrypto.randomBytes(12)
+        const cipher = nodeCrypto.createCipheriv('aes-256-gcm', this.cloudStore.key, iv)
+        cipher.setAAD(Buffer.from('openmusic-state-v1'))
+        const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()])
+        return ['v1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), ciphertext.toString('base64')].join(':')
+    }
+
+    decryptCloudState(value) {
+        const parts = String(value).split(':')
+        if (parts.length !== 4 || parts[0] !== 'v1') throw new Error('Invalid cloud snapshot format')
+        const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', this.cloudStore.key, Buffer.from(parts[1], 'base64'))
+        decipher.setAAD(Buffer.from('openmusic-state-v1'))
+        decipher.setAuthTag(Buffer.from(parts[2], 'base64'))
+        return JSON.parse(Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64')), decipher.final()]).toString('utf8'))
+    }
+
+    async restoreCloudState() {
+        const rows = await this.cloudRequest('GET', '?id=eq.primary&select=ciphertext,updated_at')
+        if (!Array.isArray(rows) || rows.length > 1) throw new Error('Invalid cloud snapshot response')
+        if (!rows.length) return
+        const state = this.decryptCloudState(rows[0].ciphertext)
+        if (state.version !== 1 || !isPlainObject(state.modules) || !/^[a-f0-9]{64}$/i.test(state.cookieKey)) throw new Error('Invalid cloud snapshot')
+        const specs = ALL_STORE_MODULES.map(name => {
+            const spec = this.serializeModulePayload(name)
+            const value = state.modules[name]
+            const array = ['logs','monitorLogs','apiLogs'].includes(name)
+            if (typeof value !== 'string' || !(array ? Array.isArray(JSON.parse(value)) : isPlainObject(JSON.parse(value)))) throw new Error('Invalid cloud module: ' + name)
+            return { ...spec, content: value }
+        })
+        if (process.env.METING_COOKIE_ENCRYPTION_KEY && !this.parseCookieEncryptionKey(process.env.METING_COOKIE_ENCRYPTION_KEY)?.equals(Buffer.from(state.cookieKey, 'hex'))) throw new Error('Cookie key conflicts with cloud snapshot')
+        this.cookieEncryptionKey = Buffer.from(state.cookieKey, 'hex')
+        for (const spec of specs) this.writeFileAtomicSync(path.join(this.getDataDir(), spec.file), spec.content, 0o600)
+        this.writeFileAtomicSync(process.env.METING_COOKIE_KEY_FILE || path.join(this.getDataDir(), COOKIE_KEY_FILE), this.cookieEncryptionKey.toString('base64'), 0o600)
+        this.cloudStore.revision = rows[0].updated_at
+    }
+
+    async persistCloudState() {
+        if (!this.cloudStore) return
+        if (this.corruptedModules.size || this.usersLoadFailed || !this.cookieEncryptionKey) throw new Error('Refusing to persist incomplete store')
+        const modules = Object.fromEntries(ALL_STORE_MODULES.map(name => [name, this.serializeModulePayload(name).content]))
+        const ciphertext = this.encryptCloudState({ version: 1, cookieKey: this.cookieEncryptionKey.toString('hex'), modules })
+        const previous = this.cloudStore.revision
+        const updated_at = new Date(Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0)).toISOString()
+        const rows = previous
+            ? await this.cloudRequest('PATCH', '?id=eq.primary&updated_at=eq.' + encodeURIComponent(previous), { ciphertext, updated_at }, 'return=representation')
+            : await this.cloudRequest('POST', '', { id: 'primary', ciphertext, updated_at }, 'return=representation')
+        if (!Array.isArray(rows) || rows.length !== 1 || !rows[0].updated_at) throw new Error('Cloud snapshot conflict; restart required')
+        this.cloudStore.revision = rows[0].updated_at
+    }
+
     async init() {
         if (this.initialized) return
         
@@ -324,10 +398,14 @@ class DataStore {
                 if (!fs.existsSync(dataDir)) {
                     fs.mkdirSync(dataDir, { recursive: true })
                 }
+                this.configureCloudStore()
+                if (this.cloudStore) await this.restoreCloudState()
                 this.initCookieEncryptionKey()
                 await this.loadFromFile()
+                if (this.cloudStore && (this.corruptedModules.size || this.usersLoadFailed)) throw new Error('Cloud store recovery failed')
                 this.registerExitHooks()
             } catch (e) {
+                if (this.cloudStore || process.env.OPENMUSIC_SUPABASE_URL || process.env.OPENMUSIC_SUPABASE_SECRET || process.env.OPENMUSIC_STORAGE_KEY) throw e
                 console.log('DataStore init:', e.message)
             }
         }
@@ -359,6 +437,7 @@ class DataStore {
             }
         }
         
+        if (this.cloudStore && !this.cloudStore.revision) await this.persistCloudState()
         this.initialized = true
     }
 
@@ -724,6 +803,7 @@ class DataStore {
 
     async writeModulesAsync(modules) {
         if (runtime !== 'node' || !modules.length) return
+        if (this.cloudStore) await this.persistCloudState()
         const dataDir = this.getDataDir()
         await fs.promises.mkdir(dataDir, { recursive: true })
         for (const moduleName of modules) {
@@ -753,7 +833,10 @@ class DataStore {
             while (this.dirtyModules.size > 0) {
                 const batch = [...this.dirtyModules]
                 this.dirtyModules.clear()
-                await this.writeModulesAsync(batch)
+                try { await this.writeModulesAsync(batch) } catch (error) {
+                    for (const name of batch) this.dirtyModules.add(name)
+                    throw error
+                }
             }
         }
         this.flushPromise = run().finally(() => {
@@ -914,7 +997,7 @@ class DataStore {
                     this.flushTimer = setTimeout(() => {
                         this.flushTimer = null
                         this.flushDueAt = 0
-                        void this.flushPendingWrites()
+                        void this.flushPendingWrites().catch(() => console.error('Deferred storage write failed'))
                     }, delayMs)
                     this.flushTimer.unref?.()
                 }
@@ -928,6 +1011,7 @@ class DataStore {
             }
         } catch (e) {
             console.error('Save data error:', e.message)
+            if (this.cloudStore && !options?.defer) throw e
         }
     }
 
